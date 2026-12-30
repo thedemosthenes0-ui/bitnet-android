@@ -494,6 +494,22 @@ static void run_probe() {
     log_mem("start");
     emit("=== BitNet NPU Probe (MT6993 / Dimensity 9500) ===");
 
+    // NeuroPilot magic number: tells which usdk adapter variant the platform expects
+    // (NP10 -> .10, NeuronService -> .9, else default).
+    {
+        void* su = dlopen("libneuron_sys_util.mtk.so", RTLD_NOW | RTLD_LOCAL);
+        if (!su) su = dlopen("/system_ext/lib64/libneuron_sys_util.mtk.so", RTLD_NOW | RTLD_LOCAL);
+        if (su) {
+            typedef int (*MagicFn)(int32_t*);
+            MagicFn fn = reinterpret_cast<MagicFn>(dlsym(su, "NeuronService_getNeuroPilotMagicNumber"));
+            int32_t magic = -999;
+            int rc = fn ? fn(&magic) : -1;
+            emit("libneuron_sys_util: NeuroPilotMagicNumber=%d (rc=%d, fn=%s)", magic, rc, fn ? "yes" : "no");
+        } else {
+            emit("libneuron_sys_util: dlopen failed: %s", dlerror());
+        }
+    }
+
     // 1. dlopen attempts + per-adapter enumeration
     const char* candidates[] = {
         "libneuronusdk_adapter.mtk.so",

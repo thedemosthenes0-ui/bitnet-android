@@ -23,6 +23,12 @@
         <uses-native-library
             android:name="libneuron_runtime.so"
             android:required="false" />
+        <uses-native-library
+            android:name="libneuron_sys_util.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuronservice_adapter.mtk.so"
+            android:required="false" />
 
         <activity
             android:name=".MainActivity"

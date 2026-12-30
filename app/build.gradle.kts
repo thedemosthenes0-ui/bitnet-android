@@ -11,8 +11,8 @@ android {
         applicationId = "com.bitnet.android"
         minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1-probe"
+        versionCode = 2
+        versionName = "0.2-probe"
 
         externalNativeBuild {
             cmake {
@@ -37,9 +37,22 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    signingConfigs {
+        create("stable") {
+            storeFile = file("../keystore/bitnet-debug.p12")
+            storePassword = "bitnetdebug"
+            keyAlias = "bitnet"
+            keyPassword = "bitnetdebug"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("stable")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("stable")
         }
     }
 }
