@@ -23,7 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
-#include <execinfo.h>
+#include <unwind.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <ctime>
@@ -35,6 +35,15 @@
 static std::string g_log;
 static FILE* g_trace = nullptr;
 
+static _Unwind_Reason_Code unwind_cb(struct _Unwind_Context* ctx, void* arg) {
+    int fd = *(int*)arg;
+    uintptr_t ip = _Unwind_GetIP(ctx);
+    char b[64];
+    int n = snprintf(b, sizeof(b), "  ip=%p%c", (void*)ip, 10);
+    ssize_t w = write(fd, b, n); (void)w;
+    return _URC_NO_REASON;
+}
+
 static void crash_handler(int sig, siginfo_t* info, void* /*ctx*/) {
     int fd = g_trace ? fileno(g_trace) : -1;
     if (fd >= 0) {
@@ -42,12 +51,7 @@ static void crash_handler(int sig, siginfo_t* info, void* /*ctx*/) {
         int n = snprintf(b, sizeof(b), "%c%c%cCRASH signal=%d code=%d addr=%p%c", 10, 10, 10, sig,
                          info ? info->si_code : 0, info ? info->si_addr : nullptr, 10);
         ssize_t w = write(fd, b, n); (void)w;
-        void* bt[24];
-        int cnt = backtrace(bt, 24);
-        for (int i = 0; i < cnt; ++i) {
-            n = snprintf(b, sizeof(b), "  #%d %p%c", i, bt[i], 10);
-            w = write(fd, b, n); (void)w;
-        }
+        _Unwind_Backtrace(unwind_cb, &fd);
         fsync(fd);
     }
     _exit(128 + sig);
