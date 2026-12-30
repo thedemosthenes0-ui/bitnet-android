@@ -128,6 +128,7 @@ struct Api {
     int (*modelAddOperation)(void*, int32_t, uint32_t, const uint32_t*, uint32_t, const uint32_t*) = nullptr;
     int (*modelIdentifyIO)(void*, uint32_t, const uint32_t*, uint32_t, const uint32_t*) = nullptr;
     int (*modelFinish)(void*) = nullptr;
+    int (*compCreate)(void*, void**) = nullptr;
     int (*compCreateForDevices)(void*, const void* const*, uint32_t, void**) = nullptr;
     int (*compFinish)(void*) = nullptr;
     void (*compFree)(void*) = nullptr;
@@ -163,6 +164,7 @@ static bool load_symbols(Api& a) {
     LOAD(modelIdentifyIO, "NeuronModel_identifyInputsAndOutputs");
     LOAD(modelFinish, "NeuronModel_finish");
     LOAD(compCreateForDevices, "NeuronCompilation_createForDevices");
+    a.compCreate = reinterpret_cast<decltype(a.compCreate)>(dlsym(h, "NeuronCompilation_create"));
     LOAD(compFinish, "NeuronCompilation_finish");
     LOAD(compFree, "NeuronCompilation_free");
     LOAD(execCreate, "NeuronExecution_create");
@@ -352,7 +354,14 @@ static bool run_fc(const Api& g, void* dev, const FcSpec& s, int* out_rc_compile
     void* comp = nullptr;
     const void* devs[1] = {dev};
     double t0 = now_ms();
-    rc = R("compilationCreateForDevices", g.compCreateForDevices(model, devs, 1, &comp));
+    if (dev) {
+        rc = R("compilationCreateForDevices", g.compCreateForDevices(model, devs, 1, &comp));
+    } else if (g.compCreate) {
+        rc = R("compilationCreate(default)", g.compCreate(model, &comp));
+    } else {
+        emit("  no compCreate symbol and no device");
+        rc = -1;
+    }
     if (rc == 0) rc = R("compilationFinish", g.compFinish(comp));
     double compileMs = now_ms() - t0;
     if (rc != 0) {
@@ -485,76 +494,71 @@ static void run_probe() {
     log_mem("start");
     emit("=== BitNet NPU Probe (MT6993 / Dimensity 9500) ===");
 
-    // 1. dlopen attempts
+    // 1. dlopen attempts + per-adapter enumeration
     const char* candidates[] = {
         "libneuronusdk_adapter.mtk.so",
-        "/system_ext/lib64/libneuronusdk_adapter.mtk.so",
         "libneuronusdk_adapter.10.mtk.so",
-        "/system_ext/lib64/libneuronusdk_adapter.10.mtk.so",
         "libneuronusdk_adapter.9.mtk.so",
+        "libneuronusdk_adapter.11.mtk.so",
+        "libneuronusdk_adapter.12.mtk.so",
+        "/system_ext/lib64/libneuronusdk_adapter.mtk.so",
+        "/system_ext/lib64/libneuronusdk_adapter.10.mtk.so",
+        "/system_ext/lib64/libneuronusdk_adapter.9.mtk.so",
         "libneuron_runtime.so",
         "/vendor/lib64/libneuron_runtime.so",
-        "libneuron_adapter_mgvi.so",
     };
     Api api;
+    void* mdla = nullptr;
+    std::string mdlaName;
+    std::vector<void*> tried;
     for (const char* name : candidates) {
         dlerror();
-        void* h = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-        if (h) {
-            emit("dlopen(%s) -> OK", name);
-            if (!api.handle && strstr(name, "adapter")) {
-                api.handle = h;
-                api.loadedName = name;
-            }
-        } else {
+        void* h = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
+        if (!h) {
             const char* e = dlerror();
             emit("dlopen(%s) -> FAIL: %s", name, e ? e : "?");
+            continue;
         }
+        emit("dlopen(%s) -> OK", name);
+        if (!strstr(name, "adapter")) continue;
+        bool dup = false;
+        for (void* t : tried) if (t == h) dup = true;
+        if (dup) { emit("  (same handle, skip)"); continue; }
+        tried.push_back(h);
+
+        Api cand; cand.handle = h; cand.loadedName = name;
+        if (!load_symbols(cand)) { emit("  [%s] symbols missing", name); continue; }
+        RuntimeVersion v{0, 0, 0};
+        int rc = cand.getVersion(&v);
+        uint32_t l1 = 0;
+        cand.getL1MemorySizeKb(&l1);
+        uint32_t nd = 0;
+        rc = cand.getDeviceCount(&nd);
+        emit("ADAPTER %s -> version %u.%u.%u L1=%u kB devices=%u (rc=%d)",
+             name, v.major, v.minor, v.patch, l1, nd, rc);
+        if (nd > 0) {
+            for (uint32_t i = 0; i < nd; ++i) {
+                void* d = nullptr;
+                const char* nm = "?";
+                int r1 = cand.getDevice(i, &d);
+                int r2 = r1 == 0 ? cand.deviceGetName(d, &nm) : -1;
+                emit("  device[%u] name=%s (rc=%d,%d)", i, nm ? nm : "?", r1, r2);
+                if (r2 == 0 && nm && strstr(nm, "mdla") && !mdla) {
+                    mdla = d;
+                    mdlaName = nm;
+                    api = cand;
+                }
+            }
+        }
+        if (!api.handle) api = cand;  // keep first working adapter for default-device try
     }
     if (!api.handle) {
-        // fall back to runtime library (no adapter API, but record it)
         emit("RESULT: no neuronusdk adapter library loadable from this app");
         return;
     }
     emit("using adapter: %s", api.loadedName);
-
-    if (!load_symbols(api)) {
-        emit("RESULT: adapter loaded but required symbols are missing");
-        return;
-    }
-
-    RuntimeVersion v{0, 0, 0};
-    int rc = api.getVersion(&v);
-    emit("Neuron_getVersion rc=%d -> %u.%u.%u", rc, v.major, v.minor, v.patch);
-    uint32_t l1 = 0;
-    rc = api.getL1MemorySizeKb(&l1);
-    emit("Neuron_getL1MemorySizeKb rc=%d -> %u kB", rc, l1);
-
-    uint32_t nd = 0;
-    rc = api.getDeviceCount(&nd);
-    emit("Neuron_getDeviceCount rc=%d -> %u", rc, nd);
-    if (rc != 0 || nd == 0) {
-        emit("RESULT: no devices");
-        return;
-    }
-    void* mdla = nullptr;
-    const char* mdlaName = nullptr;
-    for (uint32_t i = 0; i < nd; ++i) {
-        void* d = nullptr;
-        const char* nm = "?";
-        int r1 = api.getDevice(i, &d);
-        int r2 = r1 == 0 ? api.deviceGetName(d, &nm) : -1;
-        emit("  device[%u] name=%s (rc=%d,%d)", i, nm ? nm : "?", r1, r2);
-        if (r2 == 0 && nm && strstr(nm, "mdla") && !mdla) {
-            mdla = d;
-            mdlaName = nm;
-        }
-    }
-    if (!mdla) {
-        emit("RESULT: no mdla device");
-        return;
-    }
-    emit("target device: %s", mdlaName);
+    if (mdla) emit("target device: %s", mdlaName.c_str());
+    else emit("no mdla device enumerated; will try default-device NeuronCompilation_create");
 
     // 2. small FP16 baseline
     {
