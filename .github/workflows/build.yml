@@ -50,18 +50,31 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
 
+      - name: Build CLI probe (Termux / shell testing)
+        run: |
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          NDKROOT="$SDK/ndk/$NDK_VERSION"
+          ls "$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin" | head -3
+          CXX="$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -std=c++17 -DBITNET_PROBE_MAIN app/src/main/cpp/npu_probe.cpp -o npu_probe_cli -llog -ldl
+          ls -lh npu_probe_cli
+          file npu_probe_cli
+
       - name: Collect APK
         run: |
           set -e
           cp app/build/outputs/apk/debug/app-debug.apk bitnet-probe.apk
-          ls -lh bitnet-probe.apk
+          ls -lh bitnet-probe.apk npu_probe_cli
           unzip -l bitnet-probe.apk | grep -E 'lib/|AndroidManifest' | head -20
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: bitnet-probe-apk
-          path: bitnet-probe.apk
+          path: |
+            bitnet-probe.apk
+            npu_probe_cli
 
       - name: Publish rolling release
         env:
@@ -70,5 +83,6 @@ jobs:
           set -e
           TAG="probe-latest"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --title "BitNet probe (latest)" --notes "Rolling debug APK from $GITHUB_SHA"
-          gh release upload "$TAG" bitnet-probe.apk --clobber
+          gh release upload "$TAG" bitnet-probe.apk npu_probe_cli --clobber
           echo "APK: https://github.com/${{ github.repository }}/releases/download/$TAG/bitnet-probe.apk"
+          echo "CLI: https://github.com/${{ github.repository }}/releases/download/$TAG/npu_probe_cli"

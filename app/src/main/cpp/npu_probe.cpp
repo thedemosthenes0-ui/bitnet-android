@@ -39,6 +39,11 @@ static void emit(const char* fmt, ...) {
     g_log += buf;
     g_log += '\n';
     __android_log_print(ANDROID_LOG_INFO, TAG, "%s", buf);
+#ifdef BITNET_PROBE_MAIN
+    fputs(buf, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+#endif
 }
 
 static double now_ms() {
@@ -634,6 +639,14 @@ static void run_probe() {
     emit("RESULT: probe finished");
 }
 
+#ifdef BITNET_PROBE_MAIN
+int main() {
+    g_log.clear();
+    run_probe();
+    log_mem("end");
+    return 0;
+}
+#else
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_bitnet_android_MainActivity_nativeRunProbe(JNIEnv* env, jobject /*thiz*/) {
     g_log.clear();
@@ -641,3 +654,4 @@ Java_com_bitnet_android_MainActivity_nativeRunProbe(JNIEnv* env, jobject /*thiz*
     log_mem("end");
     return env->NewStringUTF(g_log.c_str());
 }
+#endif
