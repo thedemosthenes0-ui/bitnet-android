@@ -22,6 +22,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -29,6 +33,37 @@
 #define TAG "BitNetNPU"
 
 static std::string g_log;
+static FILE* g_trace = nullptr;
+
+static void crash_handler(int sig, siginfo_t* info, void* /*ctx*/) {
+    int fd = g_trace ? fileno(g_trace) : -1;
+    if (fd >= 0) {
+        char b[256];
+        int n = snprintf(b, sizeof(b), "%c%c%cCRASH signal=%d code=%d addr=%p%c", 10, 10, 10, sig,
+                         info ? info->si_code : 0, info ? info->si_addr : nullptr, 10);
+        ssize_t w = write(fd, b, n); (void)w;
+        void* bt[24];
+        int cnt = backtrace(bt, 24);
+        for (int i = 0; i < cnt; ++i) {
+            n = snprintf(b, sizeof(b), "  #%d %p%c", i, bt[i], 10);
+            w = write(fd, b, n); (void)w;
+        }
+        fsync(fd);
+    }
+    _exit(128 + sig);
+}
+
+static void install_crash_handlers() {
+    static char altstack[65536];
+    stack_t ss; ss.ss_sp = altstack; ss.ss_size = sizeof(altstack); ss.ss_flags = 0;
+    sigaltstack(&ss, nullptr);
+    struct sigaction sa; memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE};
+    for (int s : sigs) sigaction(s, &sa, nullptr);
+}
 
 static void emit(const char* fmt, ...) {
     char buf[2048];
@@ -39,6 +74,11 @@ static void emit(const char* fmt, ...) {
     g_log += buf;
     g_log += '\n';
     __android_log_print(ANDROID_LOG_INFO, TAG, "%s", buf);
+    if (g_trace) {
+        fputs(buf, g_trace);
+        fputc(10, g_trace);
+        fflush(g_trace);
+    }
 #ifdef BITNET_PROBE_MAIN
     fputs(buf, stdout);
     fputc('\n', stdout);
@@ -668,10 +708,21 @@ int main() {
 }
 #else
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_bitnet_android_MainActivity_nativeRunProbe(JNIEnv* env, jobject /*thiz*/) {
+Java_com_bitnet_android_MainActivity_nativeRunProbe(JNIEnv* env, jobject /*thiz*/, jstring tracePath) {
     g_log.clear();
+    if (tracePath) {
+        const char* p = env->GetStringUTFChars(tracePath, nullptr);
+        if (p) {
+            g_trace = fopen(p, "a");
+            env->ReleaseStringUTFChars(tracePath, p);
+        }
+    }
+    install_crash_handlers();
+    emit("=== native probe enter ===");
     run_probe();
     log_mem("end");
+    emit("=== native probe exit ===");
+    if (g_trace) { fflush(g_trace); fclose(g_trace); g_trace = nullptr; }
     return env->NewStringUTF(g_log.c_str());
 }
 #endif

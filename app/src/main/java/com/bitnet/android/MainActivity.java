@@ -17,6 +17,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
@@ -30,8 +32,9 @@ public class MainActivity extends Activity {
         System.loadLibrary("npu_probe");
     }
 
-    private native String nativeRunProbe();
+    private native String nativeRunProbe(String tracePath);
 
+    private File traceFile;
     private TextView status;
     private TextView output;
     private Button runButton;
@@ -40,6 +43,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        traceFile = new File(getExternalFilesDir(null), "probe_live.txt");
+        try { if (traceFile.exists()) traceFile.delete(); } catch (Throwable ignored) {}
+        trace("onCreate name=" + Thread.currentThread().getName());
         getWindow().setStatusBarColor(Color.parseColor("#0E0F11"));
         getWindow().setNavigationBarColor(Color.parseColor("#0E0F11"));
 
@@ -107,17 +113,31 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void trace(String msg) {
+        try {
+            if (traceFile == null) return;
+            FileOutputStream fos = new FileOutputStream(traceFile, true);
+            fos.write((msg + "\n").getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            fos.close();
+        } catch (Throwable ignored) {}
+    }
+
     private void runProbe() {
         runButton.setEnabled(false);
-        status.setText("running NPN probe on mtk-mdla ...");
+        status.setText("running NPU probe on mtk-mdla ...");
         output.setText("");
         final long t0 = System.currentTimeMillis();
+        trace("runProbe queued");
         executor.execute(() -> {
             String result;
+            trace("calling native");
             try {
-                result = nativeRunProbe();
+                result = nativeRunProbe(traceFile.getAbsolutePath());
+                trace("native returned len=" + (result == null ? -1 : result.length()));
             } catch (Throwable t) {
                 Log.e(TAG, "native probe crashed", t);
+                trace("native threw: " + Log.getStackTraceString(t));
                 result = "NATIVE CRASH: " + Log.getStackTraceString(t);
             }
             for (String line : result.split("\n")) {
