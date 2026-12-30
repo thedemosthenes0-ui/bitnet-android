@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.util.TypedValue;
@@ -32,8 +33,10 @@ public class MainActivity extends Activity {
         System.loadLibrary("npu_probe");
     }
 
-    private native String nativeRunProbe(String tracePath);
+    private native String nativeRunProbe(int traceFd);
 
+    private Uri liveUri;
+    private ParcelFileDescriptor livePfd;
     private File traceFile;
     private TextView status;
     private TextView output;
@@ -45,6 +48,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         traceFile = new File(getExternalFilesDir(null), "probe_live.txt");
         try { if (traceFile.exists()) traceFile.delete(); } catch (Throwable ignored) {}
+        openLiveTrace();
         trace("onCreate name=" + Thread.currentThread().getName());
         getWindow().setStatusBarColor(Color.parseColor("#0E0F11"));
         getWindow().setNavigationBarColor(Color.parseColor("#0E0F11"));
@@ -113,6 +117,38 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void openLiveTrace() {
+        try {
+            ContentResolver cr = getContentResolver();
+            // drop old live trace files from previous runs
+            try {
+                String[] cols = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME};
+                String sel = "relative_path = ? AND display_name LIKE ?";
+                String[] args = {"Download/BitNet/", "probe_live%"};
+                android.database.Cursor c = cr.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cols, sel, args, null);
+                if (c != null) {
+                    while (c.moveToNext()) {
+                        Uri old = android.content.ContentUris.withAppendedId(
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0));
+                        try { cr.delete(old, null, null); } catch (Throwable ignored) {}
+                    }
+                    c.close();
+                }
+            } catch (Throwable ignored) {}
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, "probe_live.txt");
+            values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/BitNet");
+            liveUri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (liveUri != null) {
+                livePfd = cr.openFileDescriptor(liveUri, "rw");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "openLiveTrace failed", t);
+            livePfd = null;
+        }
+    }
+
     private void trace(String msg) {
         try {
             if (traceFile == null) return;
@@ -133,7 +169,9 @@ public class MainActivity extends Activity {
             String result;
             trace("calling native");
             try {
-                result = nativeRunProbe(traceFile.getAbsolutePath());
+                final int tfd = (livePfd != null) ? livePfd.getFd() : -1;
+                trace("live trace fd=" + tfd + " uri=" + liveUri);
+                result = nativeRunProbe(tfd);
                 trace("native returned len=" + (result == null ? -1 : result.length()));
             } catch (Throwable t) {
                 Log.e(TAG, "native probe crashed", t);

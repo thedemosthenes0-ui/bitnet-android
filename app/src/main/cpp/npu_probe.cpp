@@ -712,17 +712,17 @@ int main() {
 }
 #else
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_bitnet_android_MainActivity_nativeRunProbe(JNIEnv* env, jobject /*thiz*/, jstring tracePath) {
+Java_com_bitnet_android_MainActivity_nativeRunProbe(JNIEnv* env, jobject /*thiz*/, jint traceFd) {
     g_log.clear();
-    if (tracePath) {
-        const char* p = env->GetStringUTFChars(tracePath, nullptr);
-        if (p) {
-            g_trace = fopen(p, "a");
-            env->ReleaseStringUTFChars(tracePath, p);
+    if (traceFd >= 0) {
+        int fd = dup(traceFd);
+        if (fd >= 0) {
+            lseek(fd, 0, SEEK_END);
+            g_trace = fdopen(fd, "a");
         }
     }
     install_crash_handlers();
-    emit("=== native probe enter ===");
+    emit("=== native probe enter (fd=%d trace=%s) ===", (int)traceFd, g_trace ? "ok" : "null");
     run_probe();
     log_mem("end");
     emit("=== native probe exit ===");
