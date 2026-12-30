@@ -1,0 +1,74 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android NDK + CMake
+        run: |
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          ls "$SDK" || true
+          echo "--- ndk ---"; ls "$SDK/ndk" || true
+          echo "--- cmake ---"; ls "$SDK/cmake" || true
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          NDK="$(ls "$SDK/ndk" 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$NDK" ]; then
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK="27.2.12479018"
+          fi
+          if [ ! -d "$SDK/cmake/3.22.1" ]; then
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" >/dev/null
+          fi
+          echo "NDK_VERSION=$NDK" >> "$GITHUB_ENV"
+          echo "using NDK $NDK"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          set -e
+          cp app/build/outputs/apk/debug/app-debug.apk bitnet-probe.apk
+          ls -lh bitnet-probe.apk
+          unzip -l bitnet-probe.apk | grep -E 'lib/|AndroidManifest' | head -20
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitnet-probe-apk
+          path: bitnet-probe.apk
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="probe-latest"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --title "BitNet probe (latest)" --notes "Rolling debug APK from $GITHUB_SHA"
+          gh release upload "$TAG" bitnet-probe.apk --clobber
+          echo "APK: https://github.com/${{ github.repository }}/releases/download/$TAG/bitnet-probe.apk"
