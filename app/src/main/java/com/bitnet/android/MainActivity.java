@@ -18,8 +18,10 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
@@ -29,14 +31,9 @@ public class MainActivity extends Activity {
     private static final String TAG = "BitNetNPU";
     private static final String FONT_MONO = "monospace";
 
-    static {
-        System.loadLibrary("npu_probe");
-    }
-
-    private native String nativeRunProbe(int traceFd);
-
     private Uri liveUri;
     private ParcelFileDescriptor livePfd;
+    private OutputStream liveOut;
     private File traceFile;
     private TextView status;
     private TextView output;
@@ -48,6 +45,17 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         traceFile = new File(getExternalFilesDir(null), "probe_live.txt");
         try { if (traceFile.exists()) traceFile.delete(); } catch (Throwable ignored) {}
+
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try {
+                String text = "JAVA CRASH thread=" + t.getName() + "\n" + Log.getStackTraceString(e);
+                trace(text);
+                writeDownload("java_crash_" + System.currentTimeMillis() + ".txt", text);
+            } catch (Throwable ignored) {}
+            if (prev != null) prev.uncaughtException(t, e);
+        });
+
         openLiveTrace();
         trace("onCreate name=" + Thread.currentThread().getName());
         getWindow().setStatusBarColor(Color.parseColor("#0E0F11"));
@@ -67,7 +75,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         status = new TextView(this);
-        status.setText("idle");
+        status.setText("idle — probe runs in an isolated child process");
         status.setTextColor(Color.parseColor("#8AB4F8"));
         status.setTypeface(Typeface.create(FONT_MONO, Typeface.NORMAL));
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -103,7 +111,6 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         runButton.setOnClickListener(v -> runProbe());
-        runProbe();
     }
 
     private int dp(int v) {
@@ -117,12 +124,20 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void liveWrite(String line) {
+        if (liveOut == null) return;
+        try {
+            liveOut.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            liveOut.flush();
+        } catch (Throwable ignored) {}
+    }
+
     private void openLiveTrace() {
         try {
             ContentResolver cr = getContentResolver();
             // drop old live trace files from previous runs
             try {
-                String[] cols = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME};
+                String[] cols = {MediaStore.MediaColumns._ID};
                 String sel = "relative_path = ? AND display_name LIKE ?";
                 String[] args = {"Download/BitNet/", "probe_live%"};
                 android.database.Cursor c = cr.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cols, sel, args, null);
@@ -142,10 +157,12 @@ public class MainActivity extends Activity {
             liveUri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
             if (liveUri != null) {
                 livePfd = cr.openFileDescriptor(liveUri, "rw");
+                liveOut = new FileOutputStream(livePfd.getFileDescriptor());
             }
         } catch (Throwable t) {
             Log.e(TAG, "openLiveTrace failed", t);
             livePfd = null;
+            liveOut = null;
         }
     }
 
@@ -159,6 +176,33 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    private String writeDownload(String name, String text) {
+        OutputStream os = null;
+        try {
+            ContentResolver cr = getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/BitNet");
+            Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) return "failed (insert returned null)";
+            os = cr.openOutputStream(uri);
+            if (os == null) return "failed (no stream)";
+            os.write(text.getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            os.close();
+            os = null;
+            return "saved to Download/BitNet/" + name;
+        } catch (Throwable t) {
+            Log.e(TAG, "writeDownload failed", t);
+            return "failed: " + t;
+        } finally {
+            if (os != null) {
+                try { os.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     private void runProbe() {
         runButton.setEnabled(false);
         status.setText("running NPU probe on mtk-mdla ...");
@@ -166,58 +210,51 @@ public class MainActivity extends Activity {
         final long t0 = System.currentTimeMillis();
         trace("runProbe queued");
         executor.execute(() -> {
-            String result;
-            trace("calling native");
+            StringBuilder sb = new StringBuilder();
+            String summary;
             try {
-                final int tfd = (livePfd != null) ? livePfd.getFd() : -1;
-                trace("live trace fd=" + tfd + " uri=" + liveUri);
-                result = nativeRunProbe(tfd);
-                trace("native returned len=" + (result == null ? -1 : result.length()));
+                File cli = new File(getApplicationInfo().nativeLibraryDir, "libnpucli.so");
+                trace("cli=" + cli.getAbsolutePath() + " exists=" + cli.exists() + " canExec=" + cli.canExecute());
+                liveWrite("=== spawn " + cli.getAbsolutePath() + " exists=" + cli.exists() + " ===");
+                if (!cli.exists()) {
+                    summary = "CLI missing at " + cli.getAbsolutePath();
+                    append(summary);
+                } else {
+                    ProcessBuilder pb = new ProcessBuilder(cli.getAbsolutePath());
+                    pb.redirectErrorStream(true);
+                    Process p = pb.start();
+                    BufferedReader br = new BufferedReader(
+                            new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line).append('\n');
+                        liveWrite(line);
+                        append(line);
+                    }
+                    br.close();
+                    int exit = p.waitFor();
+                    trace("child exit=" + exit);
+                    summary = (exit == 0)
+                            ? "probe finished cleanly"
+                            : "child exited with code " + exit + (exit > 128 ? " (native signal " + (exit - 128) + ")" : "");
+                    append("");
+                    append("EXIT " + exit + " — " + summary);
+                    liveWrite("=== child exit=" + exit + " ===");
+                }
             } catch (Throwable t) {
-                Log.e(TAG, "native probe crashed", t);
-                trace("native threw: " + Log.getStackTraceString(t));
-                result = "NATIVE CRASH: " + Log.getStackTraceString(t);
+                Log.e(TAG, "probe runner failed", t);
+                trace("runner threw: " + Log.getStackTraceString(t));
+                summary = "runner error: " + t;
+                append(summary);
             }
-            for (String line : result.split("\n")) {
-                Log.i(TAG, line);
-                append(line);
-            }
-            String exportResult = exportToDownloads(result);
-            append("");
-            append(exportResult);
+            String exportResult = writeDownload("bitnet_probe_" + System.currentTimeMillis() + ".txt", sb.toString());
+            append("EXPORT: " + exportResult);
             long secs = (System.currentTimeMillis() - t0) / 1000;
+            final String fsum = summary;
             runOnUiThread(() -> {
-                status.setText("done in " + secs + "s");
+                status.setText("done in " + secs + "s — " + fsum);
                 runButton.setEnabled(true);
             });
         });
-    }
-
-    private String exportToDownloads(String text) {
-        OutputStream os = null;
-        Uri uri = null;
-        try {
-            ContentResolver cr = getContentResolver();
-            ContentValues values = new ContentValues();
-            values.put(MediaStore.MediaColumns.DISPLAY_NAME, "bitnet_probe_" + System.currentTimeMillis() + ".txt");
-            values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
-            values.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/BitNet");
-            uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-            if (uri == null) return "EXPORT: failed (insert returned null)";
-            os = cr.openOutputStream(uri);
-            if (os == null) return "EXPORT: failed (no stream)";
-            os.write(text.getBytes(StandardCharsets.UTF_8));
-            os.flush();
-            os.close();
-            os = null;
-            return "EXPORT: saved to Download/BitNet/" + values.getAsString(MediaStore.MediaColumns.DISPLAY_NAME);
-        } catch (Throwable t) {
-            Log.e(TAG, "export failed", t);
-            return "EXPORT: failed " + t;
-        } finally {
-            if (os != null) {
-                try { os.close(); } catch (Throwable ignored) {}
-            }
-        }
     }
 }

@@ -34,6 +34,13 @@
 
 static std::string g_log;
 static FILE* g_trace = nullptr;
+static bool g_with_q16 = false;
+static std::string g_only;
+static std::string g_adapterFilter;
+
+static bool want(const char* name) {
+    return g_only.empty() || g_only == name;
+}
 
 static _Unwind_Reason_Code unwind_cb(struct _Unwind_Context* ctx, void* arg) {
     int fd = *(int*)arg;
@@ -45,14 +52,13 @@ static _Unwind_Reason_Code unwind_cb(struct _Unwind_Context* ctx, void* arg) {
 }
 
 static void crash_handler(int sig, siginfo_t* info, void* /*ctx*/) {
-    int fd = g_trace ? fileno(g_trace) : -1;
+    int fd = g_trace ? fileno(g_trace) : 1;
     if (fd >= 0) {
         char b[256];
         int n = snprintf(b, sizeof(b), "%c%c%cCRASH signal=%d code=%d addr=%p%c", 10, 10, 10, sig,
                          info ? info->si_code : 0, info ? info->si_addr : nullptr, 10);
         ssize_t w = write(fd, b, n); (void)w;
         _Unwind_Backtrace(unwind_cb, &fd);
-        fsync(fd);
     }
     _exit(128 + sig);
 }
@@ -417,14 +423,14 @@ static bool run_fc(const Api& g, void* dev, const FcSpec& s, int* out_rc_compile
         return false;
     }
     emit("  compile ok in %.1f ms", compileMs);
-    g.modelFree(model);
 
-    // ---- execute ----------------------------------------------------------
+    // ---- execute (model must stay alive while the compilation uses it) ----
     std::vector<uint8_t> outbuf(outBytes, 0);
     void* exec = nullptr;
+    emit("  step: executionCreate");
     rc = R("executionCreate", g.execCreate(comp, &exec));
-    if (rc == 0) rc = R("setInput", g.execSetInput(exec, 0, nullptr, inbuf.data(), inBytes));
-    if (rc == 0) rc = R("setOutput", g.execSetOutput(exec, 0, nullptr, outbuf.data(), outBytes));
+    if (rc == 0) { emit("  step: setInput"); rc = R("setInput", g.execSetInput(exec, 0, nullptr, inbuf.data(), inBytes)); }
+    if (rc == 0) { emit("  step: setOutput"); rc = R("setOutput", g.execSetOutput(exec, 0, nullptr, outbuf.data(), outBytes)); }
     double best = 1e30, total = 0.0;
     int runs = 0;
     if (rc == 0) {
@@ -436,9 +442,10 @@ static bool run_fc(const Api& g, void* dev, const FcSpec& s, int* out_rc_compile
             if (it > 0) { total += dt; ++runs; if (dt < best) best = dt; }
         }
     }
-    if (exec) g.execFree(exec);
+    if (exec) { emit("  step: execFree"); g.execFree(exec); }
     if (rc != 0) {
         emit("  RESULT %s: EXEC FAILED rc=%d", s.label, rc);
+        g.modelFree(model);
         g.compFree(comp);
         return false;
     }
@@ -453,6 +460,7 @@ static bool run_fc(const Api& g, void* dev, const FcSpec& s, int* out_rc_compile
 
     // ---- validate a sample of outputs -------------------------------------
     if (s.validate) {
+        emit("  step: validate");
         double maxAbs = 0.0, sumAbs = 0.0, maxLsbs = 0.0;
         int cnt = 0;
         uint32_t rows = std::min<uint32_t>(M, 2);
@@ -527,6 +535,8 @@ static bool run_fc(const Api& g, void* dev, const FcSpec& s, int* out_rc_compile
         }
     }
 
+    emit("  step: modelFree + compFree");
+    g.modelFree(model);
     g.compFree(comp);
     return true;
 }
@@ -572,6 +582,7 @@ static void run_probe() {
     std::string mdlaName;
     std::vector<void*> tried;
     for (const char* name : candidates) {
+        if (!g_adapterFilter.empty() && !strstr(name, g_adapterFilter.c_str())) continue;
         dlerror();
         void* h = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
         if (!h) {
@@ -621,41 +632,34 @@ static void run_probe() {
     else emit("no mdla device enumerated; will try default-device NeuronCompilation_create");
 
     // 2. small FP16 baseline
-    {
+    if (want("fp16")) {
         FcSpec s{"fp16_512x256", N_TENSOR_FLOAT16, N_TENSOR_FLOAT16, N_TENSOR_FLOAT16, N_TENSOR_FLOAT16,
                  1, 512, 256, 0.f, 0.02f, 0.f, 0, false, true, true, 5};
         run_fc(api, mdla, s);
     }
     // 3. unsigned quant8 baseline (weights per-tensor QUANT8_ASYMM)
-    {
+    if (want("q8u")) {
         FcSpec s{"q8u_512x256", N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_ASYMM, N_TENSOR_INT32,
                  1, 512, 256, 0.02f, 0.02f, 0.f, 64, false, false, true, 5};
         run_fc(api, mdla, s);
     }
     // 4. signed int8 activations x per-channel int8 ternary weights
-    {
+    bool q8s_ok = false;
+    if (want("q8s")) {
         FcSpec s{"q8s_perch_512x256", N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
                  N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_INT32,
                  1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
-        run_fc(api, mdla, s);
+        q8s_ok = run_fc(api, mdla, s);
     }
     // 5. unsigned int8 activations x per-channel int8 ternary weights
-    {
+    if (want("q8u_perch")) {
         FcSpec s{"q8u_perch_512x256", N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
                  N_TENSOR_QUANT8_ASYMM, N_TENSOR_INT32,
                  1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
         run_fc(api, mdla, s);
     }
-    // 6. A16W8: int16 symmetric activations x per-channel int8 ternary weights
-    bool a16w8_ok = false;
-    {
-        FcSpec s{"q16_perch_512x256", N_TENSOR_QUANT16_SYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                 N_TENSOR_QUANT16_SYMM, N_TENSOR_INT32,
-                 1, 512, 256, 0.0005f, 0.02f, 0.f, 32, true, true, true, 5};
-        a16w8_ok = run_fc(api, mdla, s);
-    }
-    // 7. mixed FP16 activations x per-channel int8 weights (if supported)
-    {
+    // 6. mixed FP16 activations x per-channel int8 weights (if supported)
+    if (want("fp16_perch")) {
         FcSpec s{"fp16_perch_512x256", N_TENSOR_FLOAT16, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
                  N_TENSOR_FLOAT16, N_TENSOR_FLOAT16,
                  1, 512, 256, 0.02f, 0.02f, 0.f, 0, true, true, true, 5};
@@ -663,51 +667,55 @@ static void run_probe() {
     }
     log_mem("after small tests");
 
-    // 8. real BitNet shapes for A16W8 if it works
-    if (a16w8_ok) {
-        emit("--- A16W8 BitNet shapes ---");
-        {
-            FcSpec s{"a16w8_ffn_gate_1x2560x6912", N_TENSOR_QUANT16_SYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                     N_TENSOR_QUANT16_SYMM, N_TENSOR_INT32,
-                     1, 2560, 6912, 0.0005f, 0.02f, 0.f, 32, true, true, false, 12};
-            run_fc(api, mdla, s);
+    // 7. real BitNet b1.58 2B4T shapes with the WORKING q8s_perch format
+    if (want("q8s") || want("shapes")) {
+        if (!q8s_ok && g_only != "shapes") {
+            emit("--- q8s small test failed, skipping shapes ---");
+        } else {
+            emit("--- q8s_perch BitNet 2B4T shapes (M=1 decode / prefill) ---");
+            struct Shape { const char* label; uint32_t M, K, N; int iters; };
+            const Shape shapes[] = {
+                {"q8s_attn_q_1x2560x2560",     1, 2560, 2560,  12},
+                {"q8s_attn_kv_1x2560x640",     1, 2560, 640,   12},
+                {"q8s_ffn_gate_1x2560x6912",   1, 2560, 6912,  12},
+                {"q8s_ffn_down_1x6912x2560",   1, 6912, 2560,  12},
+                {"q8s_prefill_16x2560x6912",   16, 2560, 6912, 8},
+                {"q8s_lmhead_1x2560x128256",   1, 2560, 128256, 6},
+            };
+            for (const Shape& sh : shapes) {
+                FcSpec s{sh.label, N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
+                         N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_INT32,
+                         sh.M, sh.K, sh.N, 0.02f, 0.02f, 0.f, 64, true, true, false, sh.iters};
+                run_fc(api, mdla, s);
+                log_mem(sh.label);
+            }
         }
-        {
-            FcSpec s{"a16w8_attn_q_1x2560x2560", N_TENSOR_QUANT16_SYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                     N_TENSOR_QUANT16_SYMM, N_TENSOR_INT32,
-                     1, 2560, 2560, 0.0005f, 0.02f, 0.f, 32, true, true, false, 12};
-            run_fc(api, mdla, s);
-        }
-        {
-            FcSpec s{"a16w8_attn_kv_1x2560x640", N_TENSOR_QUANT16_SYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                     N_TENSOR_QUANT16_SYMM, N_TENSOR_INT32,
-                     1, 2560, 640, 0.0005f, 0.02f, 0.f, 32, true, true, false, 12};
-            run_fc(api, mdla, s);
-        }
-        {
-            FcSpec s{"a16w8_prefill_16x2560x6912", N_TENSOR_QUANT16_SYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                     N_TENSOR_QUANT16_SYMM, N_TENSOR_INT32,
-                     16, 2560, 6912, 0.0005f, 0.02f, 0.f, 32, true, true, false, 8};
-            run_fc(api, mdla, s);
-        }
-        log_mem("after a16w8 ffn");
-        {
-            FcSpec s{"a16w8_lmhead_1x2560x32768", N_TENSOR_QUANT16_SYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                     N_TENSOR_QUANT16_SYMM, N_TENSOR_INT32,
-                     1, 2560, 32768, 0.0005f, 0.02f, 0.f, 32, true, true, false, 8};
-            run_fc(api, mdla, s);
-        }
-        log_mem("after lmhead");
+    }
+
+    // 8. Q16 (known to SIGSEGV inside the adapter on this device) — opt-in only
+    if (g_with_q16 && want("q16")) {
+        emit("--- q16_perch (opt-in) ---");
+        FcSpec s{"q16_perch_512x256", N_TENSOR_QUANT16_SYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
+                 N_TENSOR_QUANT16_SYMM, N_TENSOR_INT32,
+                 1, 512, 256, 0.0005f, 0.02f, 0.f, 32, true, true, true, 5};
+        run_fc(api, mdla, s);
     }
 
     emit("RESULT: probe finished");
 }
 
 #ifdef BITNET_PROBE_MAIN
-int main() {
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--with-q16") == 0) g_with_q16 = true;
+        else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) g_only = argv[++i];
+        else if (strcmp(argv[i], "--adapter") == 0 && i + 1 < argc) g_adapterFilter = argv[++i];
+    }
+    install_crash_handlers();
     g_log.clear();
     run_probe();
     log_mem("end");
+    fflush(stdout);
     return 0;
 }
 #else
