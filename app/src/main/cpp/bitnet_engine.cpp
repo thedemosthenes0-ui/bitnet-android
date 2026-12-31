@@ -660,7 +660,7 @@ static bool build_layer_net(int l, int which, int M, const char* netName, int K,
         for (int n = 0; n < tn; ++n) sc[outOffsets[t] + n] = s;
         idx += tn;
     }
-    if (g_verify && which >= 0 && l >= 0) {
+    if (g_verify && which >= 0 && l == 0) {
         CpuLayerW& cw = g_cpuw[l];
         cw.w[which] = w; cw.sc[which] = sc; cw.K[which] = K; cw.N[which] = N;
     }
@@ -1244,12 +1244,13 @@ static bool run_gen(const std::string& line) {
 // ---------------------------------------------------------------------------
 static void run_verify() {
     if (!g_verify) return;
-    if (g_layers > 3) { ev("{\"ev\":\"verify\",\"note\":\"layers>3 skipped\"}"); return; }
+    // Layer-0 NPU-vs-CPU check on the real model weights (token 9906 at position 0).
+    const int vlayers = std::min(g_layers, 1);
     Work& w = g_work;
     int token = 9906;
     // NPU run
     g_pos = 0;
-    std::vector<std::vector<float>> npu_x(g_layers + 1);
+    std::vector<std::vector<float>> npu_x(vlayers + 1);
     memset(w.x.data(), 0, w.x.size() * sizeof(float));
     {
         const int8_t* er = g_embed_q.data() + (size_t)token * HIDDEN;
@@ -1257,7 +1258,7 @@ static void run_verify() {
         for (int j = 0; j < HIDDEN; ++j) w.x[j] = (float)er[j] * sc;
         npu_x[0].assign(w.x.begin(), w.x.begin() + HIDDEN);
         NpuBackend bk;
-        for (int l = 0; l < g_layers; ++l) {
+        for (int l = 0; l < vlayers; ++l) {
             if (!layer_forward(l, 1, 0, bk)) { ev("{\"ev\":\"error\",\"msg\":\"verify npu forward failed\"}"); return; }
             npu_x[l + 1].assign(w.x.begin(), w.x.begin() + HIDDEN);
             g_pos = 0;
@@ -1265,7 +1266,7 @@ static void run_verify() {
     }
     // CPU run
     g_pos = 0;
-    std::vector<std::vector<float>> cpu_x(g_layers + 1);
+    std::vector<std::vector<float>> cpu_x(vlayers + 1);
     memset(w.x.data(), 0, w.x.size() * sizeof(float));
     {
         const int8_t* er = g_embed_q.data() + (size_t)token * HIDDEN;
@@ -1273,21 +1274,24 @@ static void run_verify() {
         for (int j = 0; j < HIDDEN; ++j) w.x[j] = (float)er[j] * sc;
         cpu_x[0].assign(w.x.begin(), w.x.begin() + HIDDEN);
         CpuBackend bk;
-        for (int l = 0; l < g_layers; ++l) {
+        for (int l = 0; l < vlayers; ++l) {
             if (!layer_forward(l, 1, 0, bk)) { ev("{\"ev\":\"error\",\"msg\":\"verify cpu forward failed\"}"); return; }
             cpu_x[l + 1].assign(w.x.begin(), w.x.begin() + HIDDEN);
             g_pos = 0;
         }
     }
-    for (int l = 0; l <= g_layers; ++l) {
-        double maxa = 0, norma = 0;
+    for (int l = 0; l <= vlayers; ++l) {
+        double maxa = 0, norma = 0, npua = 0, dot = 0;
         for (int i = 0; i < HIDDEN; ++i) {
             double d = fabs((double)npu_x[l][i] - (double)cpu_x[l][i]);
             if (d > maxa) maxa = d;
             norma += (double)cpu_x[l][i] * cpu_x[l][i];
+            npua += (double)npu_x[l][i] * npu_x[l][i];
+            dot += (double)npu_x[l][i] * cpu_x[l][i];
         }
-        ev("{\"ev\":\"verify\",\"after\":\"%s\",\"layer\":%d,\"maxabs\":%.6g,\"cpu_rms\":%.6g}",
-           l == 0 ? "embed" : "layer", l, maxa, sqrt(norma / HIDDEN));
+        double cos = (norma > 0 && npua > 0) ? dot / sqrt(norma * npua) : 0;
+        ev("{\"ev\":\"verify\",\"after\":\"%s\",\"layer\":%d,\"maxabs\":%.6g,\"cpu_rms\":%.6g,\"cos\":%.6f}",
+           l == 0 ? "embed" : "layer", l, maxa, sqrt(norma / HIDDEN), cos);
     }
     g_pos = 0;
     g_tok_hist.clear();

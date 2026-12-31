@@ -76,6 +76,22 @@ public class AgentHarness {
     // accumulators across tool rounds of one assistant message
     private String reasoningAcc = "";
     private String answerAcc = "";
+    private final List<Integer> allGenIds = new ArrayList<>();
+
+    public String debugGenIds() {
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(allGenIds.size(), 18);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(allGenIds.get(i));
+        }
+        if (allGenIds.size() > n) sb.append(" …");
+        return sb.toString();
+    }
+
+    public String debugPromptInfo() {
+        return "p=" + convTokens.size() + " ids=" + debugGenIds();
+    }
 
     public AgentHarness(EngineClient engine, Tokenizer tok, Ui ui) {
         this.engine = engine;
@@ -116,6 +132,7 @@ public class AgentHarness {
         totalDecodeMs = 0;
         reasoningAcc = "";
         answerAcc = "";
+        allGenIds.clear();
         transcript.add("User: " + text.trim() + "<|eot_id|>");
         if (convTokens.isEmpty()) {
             rebuildHistory();
@@ -177,7 +194,8 @@ public class AgentHarness {
         kvTokens.clear();
         int budget = CTX - MAX_NEW - 16;
         List<Integer> sys = new ArrayList<>();
-        addAll(sys, tok.encode(SYSTEM_PROMPT));
+        sys.add(Tokenizer.BOS);
+        addAll(sys, tok.encode("System: " + SYSTEM_PROMPT + "<|eot_id|>"));
         List<String> keep = new ArrayList<>();
         int used = sys.size();
         boolean dropped = false;
@@ -217,6 +235,7 @@ public class AgentHarness {
                 int id = o.optInt("id", -1);
                 if (id < 0) return;
                 genTokens.add(id);
+                allGenIds.add(id);
                 String txt = stream != null ? stream.push(id) : "";
                 roundRaw.append(txt);
                 totalGenTokens++;

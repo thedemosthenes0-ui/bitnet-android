@@ -99,6 +99,8 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
     private EngineClient engine;
     private Tokenizer tokenizer;
     private AgentHarness harness;
+    private final StringBuilder diagText = new StringBuilder();
+    private boolean engineStartedOnce = false;
     private volatile boolean engineReady = false;
     private boolean started = false;
     private boolean destroyed = false;
@@ -542,6 +544,14 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
         welcomeView.setGravity(Gravity.CENTER);
         welcomeView.setPadding(dp(12), dp(64), dp(12), dp(12));
         msgContainer.addView(welcomeView);
+        refreshWelcomeDiag();
+    }
+
+    private void refreshWelcomeDiag() {
+        if (welcomeView == null) return;
+        String base = "BitNet b1.58 2B4T, running locally on the NPU.\n\nAsk a question, or give it something to search, read or compute.";
+        String d = diagText.toString();
+        welcomeView.setText(d.isEmpty() ? base : base + "\n\n" + d);
     }
 
     private void removeWelcome() {
@@ -779,7 +789,8 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             tvRate.setText(lastRateText);
             if (tvFooter != null) {
                 int steps = rounds + 1;
-                tvFooter.setText(tokens + " tokens · " + lastRateText + " · " + steps + (steps == 1 ? " step" : " steps"));
+                String dbg = harness != null ? " · " + harness.debugPromptInfo() : "";
+                tvFooter.setText(tokens + " tokens · " + lastRateText + " · " + steps + (steps == 1 ? " step" : " steps") + dbg);
             }
             scrollToBottom();
         });
@@ -1046,7 +1057,13 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             try {
                 Tokenizer t = Tokenizer.load(ModelStore.tokenizerFile(this));
                 tokenizer = t;
+                int[] testIds = t.encode("Hello, world!");
+                final String tokTest = "tok[Hello, world!]=" + Arrays.toString(testIds) + " dec=" + t.decode(testIds)
+                        + " tmpl=" + Arrays.toString(t.encode("<|begin_of_text|>User: hi<|eot_id|>Assistant: "));
                 ui.post(() -> {
+                    diagText.setLength(0);
+                    diagText.append(tokTest);
+                    refreshWelcomeDiag();
                     harness = new AgentHarness(engine, tokenizer, this);
                     startEngine();
                 });
@@ -1071,6 +1088,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             args.add("2048");
             args.add("--batch");
             args.add("16");
+            args.add("--verify");
             engine.start(this, args.toArray(new String[0]));
         } catch (Throwable e) {
             String m = e.getMessage() == null ? e.toString() : e.getMessage();
@@ -1107,6 +1125,14 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             String src = o.optString("src", "");
             double ms = o.optDouble("ms", 0);
             ui.post(() -> updateLoadProgress(net, layer, src, ms));
+        } else if ("verify".equals(ev)) {
+            final String line = o.optString("after", "?") + " layer=" + o.optInt("layer", -1)
+                    + " maxabs=" + o.optString("maxabs", "?") + " rms=" + o.optString("cpu_rms", "?")
+                    + " cos=" + o.optString("cos", "?");
+            ui.post(() -> {
+                diagText.append("\nVERIFY ").append(line);
+                refreshWelcomeDiag();
+            });
         } else if ("loaded".equals(ev)) {
             ui.post(() -> onEngineLoaded(o));
         } else if ("prefill".equals(ev)) {
