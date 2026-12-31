@@ -473,7 +473,9 @@ static bool run_fc(const Api& g, void* dev, const FcSpec& s, int* out_rc_compile
                     size_t idxW = static_cast<size_t>(n) * K + j;
                     if (inF) {
                         float x = half_to_float(reinterpret_cast<uint16_t*>(inbuf.data())[idxIn]);
-                        float w = half_to_float(reinterpret_cast<uint16_t*>(wbuf.data())[idxW]);
+                        float w = wPerCh
+                                ? static_cast<float>(reinterpret_cast<const int8_t*>(wbuf.data())[idxW])
+                                : half_to_float(reinterpret_cast<uint16_t*>(wbuf.data())[idxW]);
                         acc += static_cast<double>(x) * w;
                     } else if (inQ8s) {
                         int x = reinterpret_cast<int8_t*>(inbuf.data())[idxIn];
@@ -493,7 +495,7 @@ static bool run_fc(const Api& g, void* dev, const FcSpec& s, int* out_rc_compile
                 double got, expect;
                 if (inF) {
                     got = half_to_float(reinterpret_cast<uint16_t*>(outbuf.data())[static_cast<size_t>(m) * N + n]);
-                    expect = acc;
+                    expect = acc * (wPerCh ? static_cast<double>(s.wScale) : 1.0);
                 } else if (outQ8s) {
                     int q = reinterpret_cast<int8_t*>(outbuf.data())[static_cast<size_t>(m) * N + n];
                     got = (q - outZp) * (double)sOut;
@@ -651,23 +653,7 @@ static void run_probe() {
                  1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
         q8s_ok = run_fc(api, mdla, s);
     }
-    // 5. unsigned int8 activations x per-channel int8 ternary weights
-    if (want("q8u_perch")) {
-        FcSpec s{"q8u_perch_512x256", N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                 N_TENSOR_QUANT8_ASYMM, N_TENSOR_INT32,
-                 1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
-        run_fc(api, mdla, s);
-    }
-    // 6. mixed FP16 activations x per-channel int8 weights (if supported)
-    if (want("fp16_perch")) {
-        FcSpec s{"fp16_perch_512x256", N_TENSOR_FLOAT16, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                 N_TENSOR_FLOAT16, N_TENSOR_FLOAT16,
-                 1, 512, 256, 0.02f, 0.02f, 0.f, 0, true, true, true, 5};
-        run_fc(api, mdla, s);
-    }
-    log_mem("after small tests");
-
-    // 7. real BitNet b1.58 2B4T shapes with the WORKING q8s_perch format
+    // 5. real BitNet b1.58 2B4T shapes with the WORKING q8s_perch format
     if (want("q8s") || want("shapes")) {
         if (!q8s_ok && g_only != "shapes") {
             emit("--- q8s small test failed, skipping shapes ---");
@@ -691,6 +677,22 @@ static void run_probe() {
             }
         }
     }
+
+    // 6. unsigned int8 activations x per-channel int8 ternary weights
+    if (want("q8u_perch")) {
+        FcSpec s{"q8u_perch_512x256", N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
+                 N_TENSOR_QUANT8_ASYMM, N_TENSOR_INT32,
+                 1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
+        run_fc(api, mdla, s);
+    }
+    // 7. mixed FP16 activations x per-channel int8 weights (if supported)
+    if (want("fp16_perch")) {
+        FcSpec s{"fp16_perch_512x256", N_TENSOR_FLOAT16, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
+                 N_TENSOR_FLOAT16, N_TENSOR_FLOAT16,
+                 1, 512, 256, 0.02f, 0.02f, 0.f, 0, true, true, true, 5};
+        run_fc(api, mdla, s);
+    }
+    log_mem("after small tests");
 
     // 8. Q16 (known to SIGSEGV inside the adapter on this device) — opt-in only
     if (g_with_q16 && want("q16")) {
