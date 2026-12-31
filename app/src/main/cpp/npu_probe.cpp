@@ -708,10 +708,12 @@ static void* build_fc_net(const Api& g, void* dev, uint32_t K, uint32_t N, bool 
     OperandType tIn{N_TENSOR_FLOAT16, 2, dIn, 0.f, 0};
     OperandType tW{int8w ? N_TENSOR_QUANT8_SYMM_PER_CHANNEL : N_TENSOR_FLOAT16, 2, dW, 0.f, 0};
     OperandType tB{N_TENSOR_FLOAT16, 1, dB, 0.f, 0};
+    OperandType tAct{N_INT32, 0, nullptr, 0.f, 0};
     OperandType tOut{N_TENSOR_FLOAT16, 2, dOut, 0.f, 0};
     g.modelAddOperand(model, &tIn);
     g.modelAddOperand(model, &tW);
     g.modelAddOperand(model, &tB);
+    g.modelAddOperand(model, &tAct);
     g.modelAddOperand(model, &tOut);
     if (int8w) {
         std::vector<int8_t> w(static_cast<size_t>(K) * N);
@@ -731,9 +733,11 @@ static void* build_fc_net(const Api& g, void* dev, uint32_t K, uint32_t N, bool 
         std::vector<uint16_t> b(N, 0);
         g.modelSetOperandValue(model, 2, b.data(), b.size() * 2);
     }
-    uint32_t ins[3] = {0, 1, 2}, outs[1] = {3};
-    g.modelAddOperation(model, N_FULLY_CONNECTED, 3, ins, 1, outs);
-    uint32_t mi[1] = {0}, mo[1] = {3};
+    int32_t relu = 0;
+    g.modelSetOperandValue(model, 3, &relu, sizeof(relu));
+    uint32_t ins[4] = {0, 1, 2, 3}, outs[1] = {4};
+    g.modelAddOperation(model, N_FULLY_CONNECTED, 4, ins, 1, outs);
+    uint32_t mi[1] = {0}, mo[1] = {4};
     g.modelIdentifyIO(model, 1, mi, 1, mo);
     int rmf = g.modelFinish(model);
     if (rmf != 0) {
@@ -781,9 +785,7 @@ static void run_mem_test(const Api& g, void* dev) {
     {
         HeldNet n;
         void* comp = build_fc_net(g, dev, 2560, 3840, true, true, &n, nullptr, nullptr, "qkv_keepmodel");
-        memlog("qkv compiled (model kept)", base);
-        if (n.model) { g.modelFree(n.model); n.model = nullptr; }
-        memlog("qkv model freed", base);
+        memlog("qkv compiled (model+comp)", base);
         if (comp) {
             int re = g.execCreate(comp, &n.exec);
             std::vector<uint16_t> in(2560, 0), out(3840, 0);
@@ -791,11 +793,12 @@ static void run_mem_test(const Api& g, void* dev) {
             int r2 = g.execSetOutput(n.exec, 0, nullptr, out.data(), out.size() * 2);
             double t = now_ms();
             int r3 = g.execCompute(n.exec);
-            emit("MEMTEST qkv exec after modelFree: create=%d setIn=%d setOut=%d compute=%d time=%.2f ms",
+            emit("MEMTEST qkv exec: create=%d setIn=%d setOut=%d compute=%d time=%.2f ms",
                  re, r1, r2, r3, now_ms() - t);
             memlog("qkv +exec", base);
             if (n.exec) g.execFree(n.exec);
             g.compFree(comp);
+            if (n.model) g.modelFree(n.model);
         }
         memlog("qkv all freed", base);
     }
@@ -809,7 +812,7 @@ static void run_mem_test(const Api& g, void* dev) {
         int ok = 0;
         for (int i = 0; i < 4; ++i) {
             char tag[64]; snprintf(tag, sizeof(tag), "compile_l%d", i);
-            void* comp = build_fc_net(g, dev, ks[i], ns[i], true, false, &layer[i], nullptr, nullptr, tag);
+            void* comp = build_fc_net(g, dev, ks[i], ns[i], true, true, &layer[i], nullptr, nullptr, tag);
             if (comp) {
                 if (g.execCreate(comp, &layer[i].exec) != 0) layer[i].exec = nullptr;
                 ++ok;
@@ -836,7 +839,6 @@ static void run_mem_test(const Api& g, void* dev) {
     {
         HeldNet lm;
         void* comp = build_fc_net(g, dev, 2560, 128256, true, true, &lm, nullptr, nullptr, "lmhead");
-        if (lm.model) { g.modelFree(lm.model); lm.model = nullptr; }
         if (comp && g.execCreate(comp, &lm.exec) == 0) {
             std::vector<uint16_t> in(2560, 0), out(128256, 0);
             g.execSetInput(lm.exec, 0, nullptr, in.data(), in.size() * 2);
@@ -851,6 +853,7 @@ static void run_mem_test(const Api& g, void* dev) {
             g.execFree(lm.exec);
         }
         if (comp) g.compFree(comp);
+        if (lm.model) g.modelFree(lm.model);
         memlog("lmhead freed", base);
     }
     log_mem("memtest end");
@@ -877,7 +880,7 @@ static void run_cache_variants(const Api& g, void* dev) {
         {"perch_2560_subdir_c",  2560, 2560, true,  "s", "bitnet-probe-cache-token-0000004", true},
         {"perch_2560_nocache",   2560, 2560, true,  nullptr, nullptr, false},
     };
-    void* held = nullptr; const char* heldLabel = nullptr;
+    void* held = nullptr; void* heldModel = nullptr; const char* heldLabel = nullptr;
     for (const V& v : vs) {
         const char* d = v.dir ? (v.dir[0] == 's' ? dirSub.c_str() : dir.c_str()) : nullptr;
         const uint8_t* t = nullptr;
@@ -894,9 +897,10 @@ static void run_cache_variants(const Api& g, void* dev) {
             t = nullptr;
         }
         int frc = -99;
-        void* comp = build_fc_net(g, dev, v.K, v.N, v.int8w, false, nullptr, v.useCache ? d : nullptr, t, v.label, &frc);
-        if (comp && !held && v.useCache) { held = comp; heldLabel = v.label; comp = nullptr; }
-        if (comp) g.compFree(comp);
+        HeldNet hv;
+        void* comp = build_fc_net(g, dev, v.K, v.N, v.int8w, true, &hv, v.useCache ? d : nullptr, t, v.label, &frc);
+        if (comp && !held && v.useCache) { held = comp; heldModel = hv.model; heldLabel = v.label; comp = nullptr; }
+        else if (comp) { g.compFree(comp); if (hv.model) g.modelFree(hv.model); }
         if (held) break; // first success: run store/restore test below
     }
     if (!held) { emit("CACHEV: no variant produced a cached compilation"); return; }
@@ -932,6 +936,7 @@ static void run_cache_variants(const Api& g, void* dev) {
         }
     }
     g.compFree(held);
+    if (heldModel) g.modelFree(heldModel);
 }
 
 // ---------------------------------------------------------------------------
