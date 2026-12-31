@@ -25,6 +25,7 @@
 #include <csignal>
 #include <unwind.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <ctime>
 #include <string>
@@ -37,9 +38,13 @@ static FILE* g_trace = nullptr;
 static bool g_with_q16 = false;
 static std::string g_only;
 static std::string g_adapterFilter;
+static std::string g_cacheDir;
 
 static bool want(const char* name) {
     return g_only.empty() || g_only == name;
+}
+static bool only(const char* name) {
+    return !g_only.empty() && g_only == name;
 }
 
 static _Unwind_Reason_Code unwind_cb(struct _Unwind_Context* ctx, void* arg) {
@@ -182,6 +187,10 @@ struct Api {
     int (*compCreateForDevices)(void*, const void* const*, uint32_t, void**) = nullptr;
     int (*compFinish)(void*) = nullptr;
     void (*compFree)(void*) = nullptr;
+    int (*compSetCaching)(void*, const char*, const uint8_t*) = nullptr;
+    int (*compGetNetworkSize)(void*, size_t*) = nullptr;
+    int (*compStoreNetwork)(void*, void*, size_t) = nullptr;
+    int (*modelRestore)(void**, void**, const void*, size_t) = nullptr;
     int (*execCreate)(void*, void**) = nullptr;
     void (*execFree)(void*) = nullptr;
     int (*execSetInput)(void*, int32_t, const void*, const void*, size_t) = nullptr;
@@ -217,6 +226,10 @@ static bool load_symbols(Api& a) {
     a.compCreate = reinterpret_cast<decltype(a.compCreate)>(dlsym(h, "NeuronCompilation_create"));
     LOAD(compFinish, "NeuronCompilation_finish");
     LOAD(compFree, "NeuronCompilation_free");
+    a.compSetCaching = reinterpret_cast<decltype(a.compSetCaching)>(dlsym(h, "NeuronCompilation_setCaching"));
+    a.compGetNetworkSize = reinterpret_cast<decltype(a.compGetNetworkSize)>(dlsym(h, "NeuronCompilation_getCompiledNetworkSize"));
+    a.compStoreNetwork = reinterpret_cast<decltype(a.compStoreNetwork)>(dlsym(h, "NeuronCompilation_storeCompiledNetwork"));
+    a.modelRestore = reinterpret_cast<decltype(a.modelRestore)>(dlsym(h, "NeuronModel_restoreFromCompiledNetwork"));
     LOAD(execCreate, "NeuronExecution_create");
     LOAD(execFree, "NeuronExecution_free");
     LOAD(execSetInput, "NeuronExecution_setInput");
@@ -544,6 +557,121 @@ static bool run_fc(const Api& g, void* dev, const FcSpec& s, int* out_rc_compile
 }
 
 // ---------------------------------------------------------------------------
+// Compiled-network caching / restore test (fp16_perch 2560x2560)
+// ---------------------------------------------------------------------------
+static void run_cache_test(const Api& g, void* dev) {
+    if (!g.compSetCaching || !g.compGetNetworkSize || !g.compStoreNetwork || !g.modelRestore) {
+        emit("CACHE: caching symbols missing"); return;
+    }
+    std::string dir = g_cacheDir.empty() ? "/data/local/tmp/npu_cache" : g_cacheDir;
+    mkdir(dir.c_str(), 0700);
+    emit("CACHE: dir=%s", dir.c_str());
+    const uint32_t M = 1, K = 2560, N = 2560;
+    const size_t wBytes = static_cast<size_t>(K) * N;
+    std::vector<int8_t> w(wBytes);
+    for (size_t i = 0; i < wBytes; ++i) {
+        int32_t t = static_cast<int32_t>((i * 2654435761u) % 3);
+        w[i] = static_cast<int8_t>(t == 0 ? -1 : (t == 1 ? 0 : 1));
+    }
+    std::vector<float> wsc(N, 0.02f);
+    std::vector<uint16_t> in(K), out(N, 0);
+    for (uint32_t j = 0; j < K; ++j)
+        in[j] = float_to_half(static_cast<float>(static_cast<int>((j * 13) % 17) - 8) * 0.02f);
+
+    auto build_model = [&]() -> void* {
+        void* model = nullptr;
+        g.modelCreate(&model);
+        uint32_t dIn[2] = {M, K}, dW[2] = {N, K}, dB[1] = {N}, dOut[2] = {M, N};
+        OperandType tIn{N_TENSOR_FLOAT16, 2, dIn, 0.f, 0};
+        OperandType tW{N_TENSOR_QUANT8_SYMM_PER_CHANNEL, 2, dW, 0.f, 0};
+        OperandType tB{N_TENSOR_FLOAT16, 1, dB, 0.f, 0};
+        OperandType tOut{N_TENSOR_FLOAT16, 2, dOut, 0.f, 0};
+        g.modelAddOperand(model, &tIn); g.modelAddOperand(model, &tW);
+        g.modelAddOperand(model, &tB); g.modelAddOperand(model, &tOut);
+        g.modelSetOperandValue(model, 1, w.data(), wBytes);
+        std::vector<uint16_t> b(N, 0);
+        g.modelSetOperandValue(model, 2, b.data(), N * 2);
+        SymmPerChannelQuantParams pc{0, N, wsc.data()};
+        g.modelSetSymmPerChannel(model, 1, &pc);
+        uint32_t ins[3] = {0, 1, 2}, outs[1] = {3};
+        g.modelAddOperation(model, N_FULLY_CONNECTED, 3, ins, 1, outs);
+        uint32_t mi[1] = {0}, mo[1] = {3};
+        g.modelIdentifyIO(model, 1, mi, 1, mo);
+        int rc = g.modelFinish(model);
+        if (rc != 0) emit("CACHE: modelFinish rc=%d", rc);
+        return model;
+    };
+    auto compile_cached = [&](uint8_t tokenByte, const char* label) -> void* {
+        void* model = build_model();
+        void* comp = nullptr;
+        const void* devs[1] = {dev};
+        double t0 = now_ms();
+        int rc = g.compCreateForDevices(model, devs, 1, &comp);
+        uint8_t token[32]; memset(token, tokenByte, 32);
+        int rc2 = comp ? g.compSetCaching(comp, dir.c_str(), token) : -1;
+        int rc3 = (comp && rc == 0) ? g.compFinish(comp) : -1;
+        emit("CACHE[%s]: create rc=%d setCaching rc=%d finish rc=%d time=%.1f ms",
+             label, rc, rc2, rc3, now_ms() - t0);
+        g.modelFree(model);
+        return (rc3 == 0) ? comp : nullptr;
+    };
+
+    void* comp1 = compile_cached(0xA5, "first");
+    if (comp1) {
+        size_t nsz = 0;
+        int rcg = g.compGetNetworkSize(comp1, &nsz);
+        emit("CACHE: getCompiledNetworkSize rc=%d size=%zu (%.1f MB)", rcg, nsz, nsz / 1048576.0);
+        if (rcg == 0 && nsz > 0) {
+            std::vector<uint8_t> buf(nsz);
+            int rcs = g.compStoreNetwork(comp1, buf.data(), nsz);
+            emit("CACHE: storeCompiledNetwork rc=%d", rcs);
+            if (rcs == 0) {
+                std::string path = dir + "/probe_net.bin";
+                FILE* f = fopen(path.c_str(), "wb");
+                if (f) { fwrite(buf.data(), 1, nsz, f); fclose(f); emit("CACHE: wrote %s", path.c_str()); }
+                void* model2 = nullptr; void* comp2 = nullptr;
+                double t0 = now_ms();
+                int rcr = g.modelRestore(&model2, &comp2, buf.data(), nsz);
+                emit("CACHE: restoreFromCompiledNetwork rc=%d model=%p comp=%p time=%.1f ms",
+                     rcr, model2, comp2, now_ms() - t0);
+                if (rcr == 0 && comp2) {
+                    void* exec = nullptr;
+                    int rce = g.execCreate(comp2, &exec);
+                    emit("CACHE: restored execCreate rc=%d", rce);
+                    if (rce == 0) {
+                        int r1 = g.execSetInput(exec, 0, nullptr, in.data(), K * 2);
+                        int r2 = g.execSetOutput(exec, 0, nullptr, out.data(), N * 2);
+                        double t1 = now_ms();
+                        int rcc = g.execCompute(exec);
+                        emit("CACHE: restored setInput=%d setOutput=%d compute=%d time=%.2f ms", r1, r2, rcc, now_ms() - t1);
+                        for (int n = 0; n < 3; ++n) {
+                            double ref = 0.0;
+                            for (uint32_t j = 0; j < K; ++j)
+                                ref += static_cast<double>(half_to_float(in[j])) * w[static_cast<size_t>(n) * K + j] * 0.02;
+                            emit("CACHE: restored out[0][%d]=%.6g ref=%.6g", n,
+                                 static_cast<double>(half_to_float(out[n])), ref);
+                        }
+                    }
+                    if (exec) g.execFree(exec);
+                    if (comp2) g.compFree(comp2);
+                    if (model2) g.modelFree(model2);
+                }
+            }
+        }
+        g.compFree(comp1);
+    }
+    void* comp2 = compile_cached(0xA5, "second_same_token");
+    if (comp2) {
+        size_t nsz2 = 0;
+        g.compGetNetworkSize(comp2, &nsz2);
+        emit("CACHE: second compiled size=%zu (getSize may fail on restored)", nsz2);
+        g.compFree(comp2);
+    }
+    void* comp3 = compile_cached(0x5A, "fresh_other_token");
+    if (comp3) g.compFree(comp3);
+}
+
+// ---------------------------------------------------------------------------
 // Main probe
 // ---------------------------------------------------------------------------
 static void run_probe() {
@@ -633,75 +761,91 @@ static void run_probe() {
     if (mdla) emit("target device: %s", mdlaName.c_str());
     else emit("no mdla device enumerated; will try default-device NeuronCompilation_create");
 
-    // 2. small FP16 baseline
-    if (want("fp16")) {
-        FcSpec s{"fp16_512x256", N_TENSOR_FLOAT16, N_TENSOR_FLOAT16, N_TENSOR_FLOAT16, N_TENSOR_FLOAT16,
-                 1, 512, 256, 0.f, 0.02f, 0.f, 0, false, true, true, 5};
-        run_fc(api, mdla, s);
-    }
-    // 3. unsigned quant8 baseline (weights per-tensor QUANT8_ASYMM)
-    if (want("q8u")) {
-        FcSpec s{"q8u_512x256", N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_ASYMM, N_TENSOR_INT32,
-                 1, 512, 256, 0.02f, 0.02f, 0.f, 64, false, false, true, 5};
-        run_fc(api, mdla, s);
-    }
-    // 4. signed int8 activations x per-channel int8 ternary weights
-    bool q8s_ok = false;
-    if (want("q8s")) {
-        FcSpec s{"q8s_perch_512x256", N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                 N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_INT32,
-                 1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
-        q8s_ok = run_fc(api, mdla, s);
-    }
-    // 5. real BitNet b1.58 2B4T shapes with the WORKING q8s_perch format
-    if (want("q8s") || want("shapes")) {
-        if (!q8s_ok && g_only != "shapes") {
-            emit("--- q8s small test failed, skipping shapes ---");
-        } else {
-            emit("--- q8s_perch BitNet 2B4T shapes (M=1 decode / prefill) ---");
-            struct Shape { const char* label; uint32_t M, K, N; int iters; };
-            const Shape shapes[] = {
-                {"q8s_attn_q_1x2560x2560",     1, 2560, 2560,  12},
-                {"q8s_attn_kv_1x2560x640",     1, 2560, 640,   12},
-                {"q8s_ffn_gate_1x2560x6912",   1, 2560, 6912,  12},
-                {"q8s_ffn_down_1x6912x2560",   1, 6912, 2560,  12},
-                {"q8s_prefill_16x2560x6912",   16, 2560, 6912, 8},
-                {"q8s_lmhead_1x2560x128256",   1, 2560, 128256, 6},
-            };
-            for (const Shape& sh : shapes) {
-                FcSpec s{sh.label, N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                         N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_INT32,
-                         sh.M, sh.K, sh.N, 0.02f, 0.02f, 0.f, 64, true, true, false, sh.iters};
-                run_fc(api, mdla, s);
-                log_mem(sh.label);
-            }
-        }
-    }
+    const bool dflt = g_only.empty();
+    struct Shape { const char* label; uint32_t M, K, N; int iters; };
 
-    // 6. unsigned int8 activations x per-channel int8 ternary weights
-    if (want("q8u_perch")) {
-        FcSpec s{"q8u_perch_512x256", N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
-                 N_TENSOR_QUANT8_ASYMM, N_TENSOR_INT32,
-                 1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
-        run_fc(api, mdla, s);
-    }
-    // 7. mixed FP16 activations x per-channel int8 weights (if supported)
-    if (want("fp16_perch")) {
+    // --- fp16_perch small validation (default + --only fp16_perch) ---
+    if (dflt || only("fp16_perch")) {
         FcSpec s{"fp16_perch_512x256", N_TENSOR_FLOAT16, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
                  N_TENSOR_FLOAT16, N_TENSOR_FLOAT16,
                  1, 512, 256, 0.02f, 0.02f, 0.f, 0, true, true, true, 5};
         run_fc(api, mdla, s);
     }
-    log_mem("after small tests");
 
-    // 8. Q16 (known to SIGSEGV inside the adapter on this device) — opt-in only
-    if (g_with_q16 && want("q16")) {
+    // --- real BitNet 2B4T shapes with fp16_perch (default + --only fp16shapes) ---
+    if (dflt || only("fp16shapes")) {
+        emit("--- fp16_perch BitNet 2B4T shapes (M=1 decode / prefill / fused) ---");
+        const Shape shapes[] = {
+            {"fp16_attn_q_1x2560x2560",       1, 2560, 2560,  12},
+            {"fp16_attn_kv_1x2560x640",       1, 2560, 640,   12},
+            {"fp16_attn_qkv_1x2560x3840",     1, 2560, 3840,  12},
+            {"fp16_ffn_gateup_1x2560x13824",  1, 2560, 13824, 12},
+            {"fp16_ffn_down_1x6912x2560",     1, 6912, 2560,  12},
+            {"fp16_prefill16_gateup",         16, 2560, 13824, 8},
+            {"fp16_prefill64_gateup",         64, 2560, 13824, 6},
+            {"fp16_lmhead_1x2560x128256",     1, 2560, 128256, 5},
+        };
+        for (const Shape& sh : shapes) {
+            FcSpec s{sh.label, N_TENSOR_FLOAT16, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
+                     N_TENSOR_FLOAT16, N_TENSOR_FLOAT16,
+                     sh.M, sh.K, sh.N, 0.02f, 0.02f, 0.f, 0, true, true, false, sh.iters};
+            run_fc(api, mdla, s);
+            log_mem(sh.label);
+        }
+    }
+
+    // --- compiled-network caching / restore test (default + --only cache) ---
+    if (dflt || only("cache")) {
+        run_cache_test(api, mdla);
+    }
+
+    // --- q8s_perch shapes (--only q8s) ---
+    if (only("q8s")) {
+        FcSpec small{"q8s_perch_512x256", N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
+                     N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_INT32,
+                     1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
+        run_fc(api, mdla, small);
+        emit("--- q8s_perch BitNet 2B4T shapes ---");
+        const Shape shapes[] = {
+            {"q8s_attn_q_1x2560x2560",     1, 2560, 2560,  12},
+            {"q8s_attn_kv_1x2560x640",     1, 2560, 640,   12},
+            {"q8s_ffn_gate_1x2560x6912",   1, 2560, 6912,  12},
+            {"q8s_ffn_down_1x6912x2560",   1, 6912, 2560,  12},
+            {"q8s_prefill_16x2560x6912",   16, 2560, 6912, 8},
+            {"q8s_lmhead_1x2560x128256",   1, 2560, 128256, 6},
+        };
+        for (const Shape& sh : shapes) {
+            FcSpec s{sh.label, N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
+                     N_TENSOR_QUANT8_ASYMM_SIGNED, N_TENSOR_INT32,
+                     sh.M, sh.K, sh.N, 0.02f, 0.02f, 0.f, 64, true, true, false, sh.iters};
+            run_fc(api, mdla, s);
+        }
+    }
+    // --- individual legacy tests via --only ---
+    if (only("fp16")) {
+        FcSpec s{"fp16_512x256", N_TENSOR_FLOAT16, N_TENSOR_FLOAT16, N_TENSOR_FLOAT16, N_TENSOR_FLOAT16,
+                 1, 512, 256, 0.f, 0.02f, 0.f, 0, false, true, true, 5};
+        run_fc(api, mdla, s);
+    }
+    if (only("q8u")) {
+        FcSpec s{"q8u_512x256", N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_ASYMM, N_TENSOR_INT32,
+                 1, 512, 256, 0.02f, 0.02f, 0.f, 64, false, false, true, 5};
+        run_fc(api, mdla, s);
+    }
+    if (only("q8u_perch")) {
+        FcSpec s{"q8u_perch_512x256", N_TENSOR_QUANT8_ASYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
+                 N_TENSOR_QUANT8_ASYMM, N_TENSOR_INT32,
+                 1, 512, 256, 0.02f, 0.02f, 0.f, 64, true, true, true, 5};
+        run_fc(api, mdla, s);
+    }
+    if (g_with_q16 && (dflt || only("q16"))) {
         emit("--- q16_perch (opt-in) ---");
         FcSpec s{"q16_perch_512x256", N_TENSOR_QUANT16_SYMM, N_TENSOR_QUANT8_SYMM_PER_CHANNEL,
                  N_TENSOR_QUANT16_SYMM, N_TENSOR_INT32,
                  1, 512, 256, 0.0005f, 0.02f, 0.f, 32, true, true, true, 5};
         run_fc(api, mdla, s);
     }
+    log_mem("after tests");
 
     emit("RESULT: probe finished");
 }
@@ -712,7 +856,9 @@ int main(int argc, char** argv) {
         if (strcmp(argv[i], "--with-q16") == 0) g_with_q16 = true;
         else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) g_only = argv[++i];
         else if (strcmp(argv[i], "--adapter") == 0 && i + 1 < argc) g_adapterFilter = argv[++i];
+        else if (strcmp(argv[i], "--cachedir") == 0 && i + 1 < argc) g_cacheDir = argv[++i];
     }
+    if (!g_cacheDir.empty()) mkdir(g_cacheDir.c_str(), 0700);
     install_crash_handlers();
     g_log.clear();
     run_probe();

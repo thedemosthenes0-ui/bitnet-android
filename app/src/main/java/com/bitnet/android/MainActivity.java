@@ -220,7 +220,10 @@ public class MainActivity extends Activity {
                     summary = "CLI missing at " + cli.getAbsolutePath();
                     append(summary);
                 } else {
-                    ProcessBuilder pb = new ProcessBuilder(cli.getAbsolutePath());
+                    File cacheDir = new File(getCacheDir(), "npu_cache");
+                    cacheDir.mkdirs();
+                    ProcessBuilder pb = new ProcessBuilder(cli.getAbsolutePath(),
+                            "--cachedir", cacheDir.getAbsolutePath());
                     pb.redirectErrorStream(true);
                     Process p = pb.start();
                     BufferedReader br = new BufferedReader(
