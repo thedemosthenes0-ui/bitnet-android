@@ -11,8 +11,8 @@ android {
         applicationId = "com.bitnet.android"
         minSdk = 31
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.16-promptfix"
+        versionCode = 17
+        versionName = "0.17-verify"
 
         externalNativeBuild {
             cmake {

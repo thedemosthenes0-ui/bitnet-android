@@ -640,6 +640,29 @@ static bool load_embedding() {
 }
 
 // Build one layer net given packed ternary tensors; returns false on error.
+static void cmpvec(const char* tag, const float* a, const float* b, int n) {
+    double maxabs = 0, rmsA = 0, rmsB = 0, dot = 0;
+    float maxA = 0, maxB = 0;
+    int nanA = 0, nanB = 0, infA = 0, infB = 0;
+    for (int i = 0; i < n; ++i) {
+        float va = a[i], vb = b[i];
+        if (!std::isfinite(va)) { if (std::isnan(va)) nanA++; else infA++; continue; }
+        if (!std::isfinite(vb)) { if (std::isnan(vb)) nanB++; else infB++; continue; }
+        double d = fabs((double)va - (double)vb);
+        if (d > maxabs) maxabs = d;
+        float aa = fabsf(va), ab = fabsf(vb);
+        if (aa > maxA) maxA = aa;
+        if (ab > maxB) maxB = ab;
+        rmsA += (double)va * va;
+        rmsB += (double)vb * vb;
+        dot += (double)va * vb;
+    }
+    double cos = (rmsA > 0 && rmsB > 0) ? dot / sqrt(rmsA * rmsB) : 0;
+    ev("{\"ev\":\"verify\",\"stage\":\"%s\",\"rms_ref\":%.5g,\"rms_npu\":%.5g,\"max_ref\":%.5g,\"max_npu\":%.5g,"
+       "\"maxabs\":%.5g,\"cos\":%.6f,\"nan_ref\":%d,\"nan_npu\":%d,\"inf_ref\":%d,\"inf_npu\":%d}",
+       tag, sqrt(rmsA / n), sqrt(rmsB / n), maxA, maxB, maxabs, cos, nanA, nanB, infA, infB);
+}
+
 static bool build_layer_net(int l, int which, int M, const char* netName, int K, int N,
                             const std::vector<std::string>& packedNames, const std::vector<int>& outOffsets,
                             const std::vector<int>& outNs, const std::vector<std::string>& scaleNames,
@@ -762,7 +785,16 @@ static bool engine_load() {
     }
     if (!g_dev) { ev("{\"ev\":\"error\",\"msg\":\"mtk-mdla device not found (devices=%u)\"}", nd); return false; }
     if (!st_load(g_model_path)) return false;
-    if (g_cache_enabled && !g_cache_dir.empty()) mkdir(g_cache_dir.c_str(), 0700);
+    if (g_cache_enabled && !g_cache_dir.empty()) {
+        // mkdir -p (externalFilesDir/npu_cache/v1: parents may not exist yet)
+        std::string p;
+        for (size_t i = 0; i <= g_cache_dir.size(); ++i) {
+            if (i == g_cache_dir.size() || g_cache_dir[i] == '/') {
+                if (!p.empty()) mkdir(p.c_str(), 0700);
+            }
+            if (i < g_cache_dir.size()) p.push_back(g_cache_dir[i]);
+        }
+    }
     {
         // tunable fake NN_dtype params from config.json are fixed for 2B4T
         if (getenv("BITNET_LAYERS")) g_layers = atoi(getenv("BITNET_LAYERS"));
@@ -819,16 +851,33 @@ struct Backend {
     virtual bool fc(int layer, int which, const float* in, int B, float* out) = 0;
 };
 
+// W1.58A8: activations are quantized per token to int8 (absmax 127) then
+// dequantized before the projection, matching BitNet's trained forward pass.
+static void quant_act_row(const float* src, int K, float* dst) {
+    float mx = 0.f;
+    for (int k = 0; k < K; ++k) { float a = fabsf(src[k]); if (a > mx) mx = a; }
+    float qs = mx > 1e-5f ? 127.0f / mx : 127000.0f;
+    float inv = 1.0f / qs;
+    for (int k = 0; k < K; ++k) {
+        int q = (int)lroundf(src[k] * qs);
+        if (q > 127) q = 127; else if (q < -128) q = -128;
+        dst[k] = (float)q * inv;
+    }
+}
+
+static std::vector<float> g_actbuf;
+
 struct NpuBackend : Backend {
     bool fc(int layer, int which, const float* in, int B, float* out) override {
         NpuNet& n = g_nets[layer][which];
         if (!n.valid()) return false;
         const int K = n.K, N = n.N;
+        if ((int)g_actbuf.size() < K) g_actbuf.resize(K);
         // inputs
         for (int b = 0; b < B; ++b) {
-            const float* src = in + (size_t)b * K;
+            quant_act_row(in + (size_t)b * K, K, g_actbuf.data());
             uint16_t* dst = n.in.data() + (size_t)b * K;
-            for (int k = 0; k < K; ++k) dst[k] = f2h(src[k]);
+            for (int k = 0; k < K; ++k) dst[k] = f2h(g_actbuf[k]);
         }
         // zero pad rows
         if (B < n.M) {
@@ -851,8 +900,15 @@ struct CpuBackend : Backend {
         const int K = cw.K[which], N = cw.N[which];
         const int8_t* w = cw.w[which].data();
         const float* sc = cw.sc[which].data();
+        std::vector<float> qrow;
+        if (g_verify) qrow.resize(K);
         for (int b = 0; b < B; ++b) {
-            const float* x = in + (size_t)b * K;
+            const float* xin = in + (size_t)b * K;
+            const float* x = xin;
+            if (g_verify) {
+                quant_act_row(xin, K, qrow.data());
+                x = qrow.data();
+            }
             float* y = out + (size_t)b * N;
             for (int n = 0; n < N; ++n) {
                 const int8_t* wr = w + (size_t)n * K;
@@ -1244,55 +1300,85 @@ static bool run_gen(const std::string& line) {
 // ---------------------------------------------------------------------------
 static void run_verify() {
     if (!g_verify) return;
-    // Layer-0 NPU-vs-CPU check on the real model weights (token 9906 at position 0).
-    const int vlayers = std::min(g_layers, 1);
+    // Layer-0 stage-by-stage NPU-vs-CPU check on the real model weights
+    // (token 9906 = "Hello", position 0). CPU reference = same unpacked int8
+    // weights, float32 math, with the same A8 activation quantization.
     Work& w = g_work;
-    int token = 9906;
-    // NPU run
+    const int token = 9906;
     g_pos = 0;
-    std::vector<std::vector<float>> npu_x(vlayers + 1);
+    g_tok_hist.clear();
     memset(w.x.data(), 0, w.x.size() * sizeof(float));
+    std::vector<float> x0(HIDDEN);
     {
         const int8_t* er = g_embed_q.data() + (size_t)token * HIDDEN;
         float sc = g_embed_scale[token];
-        for (int j = 0; j < HIDDEN; ++j) w.x[j] = (float)er[j] * sc;
-        npu_x[0].assign(w.x.begin(), w.x.begin() + HIDDEN);
-        NpuBackend bk;
-        for (int l = 0; l < vlayers; ++l) {
-            if (!layer_forward(l, 1, 0, bk)) { ev("{\"ev\":\"error\",\"msg\":\"verify npu forward failed\"}"); return; }
-            npu_x[l + 1].assign(w.x.begin(), w.x.begin() + HIDDEN);
-            g_pos = 0;
-        }
+        for (int j = 0; j < HIDDEN; ++j) x0[j] = (float)er[j] * sc;
     }
-    // CPU run
-    g_pos = 0;
-    std::vector<std::vector<float>> cpu_x(vlayers + 1);
-    memset(w.x.data(), 0, w.x.size() * sizeof(float));
+    LayerNorms& ln = g_norms[0];
+    NpuBackend nb;
+    CpuBackend cb;
+
+    std::vector<float> h(HIDDEN);
+    rmsnorm(x0.data(), ln.in_norm.data(), h.data(), HIDDEN);
+    std::vector<float> qkv_n(QKVN), qkv_c(QKVN);
+    nb.fc(0, 0, h.data(), 1, qkv_n.data());
+    cb.fc(0, 0, h.data(), 1, qkv_c.data());
+    cmpvec("qkv", qkv_c.data(), qkv_n.data(), QKVN);
+
+    // attention computed from the CPU qkv (shared code path)
+    std::vector<float> attn(HIDDEN);
     {
-        const int8_t* er = g_embed_q.data() + (size_t)token * HIDDEN;
-        float sc = g_embed_scale[token];
-        for (int j = 0; j < HIDDEN; ++j) w.x[j] = (float)er[j] * sc;
-        cpu_x[0].assign(w.x.begin(), w.x.begin() + HIDDEN);
-        CpuBackend bk;
-        for (int l = 0; l < vlayers; ++l) {
-            if (!layer_forward(l, 1, 0, bk)) { ev("{\"ev\":\"error\",\"msg\":\"verify cpu forward failed\"}"); return; }
-            cpu_x[l + 1].assign(w.x.begin(), w.x.begin() + HIDDEN);
-            g_pos = 0;
+        float* row = qkv_c.data();
+        for (int hd = 0; hd < NHEADS; ++hd) rope_apply(row + hd * HD, 0);
+        float* k = row + HIDDEN;
+        for (int kv = 0; kv < NKV; ++kv) rope_apply(k + kv * HD, 0);
+        float* v = row + HIDDEN + KVDIM;
+        for (int hd = 0; hd < NHEADS; ++hd) {
+            int kvh = hd / GQA_REP;
+            // single token: softmax weight 1.0 on itself
+            const float* vv = v + kvh * HD;
+            float* o = attn.data() + hd * HD;
+            for (int d = 0; d < HD; ++d) o[d] = vv[d];
         }
     }
-    for (int l = 0; l <= vlayers; ++l) {
-        double maxa = 0, norma = 0, npua = 0, dot = 0;
-        for (int i = 0; i < HIDDEN; ++i) {
-            double d = fabs((double)npu_x[l][i] - (double)cpu_x[l][i]);
-            if (d > maxa) maxa = d;
-            norma += (double)cpu_x[l][i] * cpu_x[l][i];
-            npua += (double)npu_x[l][i] * npu_x[l][i];
-            dot += (double)npu_x[l][i] * cpu_x[l][i];
-        }
-        double cos = (norma > 0 && npua > 0) ? dot / sqrt(norma * npua) : 0;
-        ev("{\"ev\":\"verify\",\"after\":\"%s\",\"layer\":%d,\"maxabs\":%.6g,\"cpu_rms\":%.6g,\"cos\":%.6f}",
-           l == 0 ? "embed" : "layer", l, maxa, sqrt(norma / HIDDEN), cos);
+    rmsnorm(attn.data(), ln.attn_sub.data(), attn.data(), HIDDEN);
+    std::vector<float> o_n(HIDDEN), o_c(HIDDEN);
+    nb.fc(0, 1, attn.data(), 1, o_n.data());
+    cb.fc(0, 1, attn.data(), 1, o_c.data());
+    cmpvec("o", o_c.data(), o_n.data(), HIDDEN);
+
+    std::vector<float> x1(HIDDEN);
+    for (int i = 0; i < HIDDEN; ++i) x1[i] = x0[i] + o_c[i];
+    std::vector<float> h2(HIDDEN);
+    rmsnorm(x1.data(), ln.post_norm.data(), h2.data(), HIDDEN);
+    std::vector<float> gu_n(FFNN), gu_c(FFNN);
+    nb.fc(0, 2, h2.data(), 1, gu_n.data());
+    cb.fc(0, 2, h2.data(), 1, gu_c.data());
+    cmpvec("gateup", gu_c.data(), gu_n.data(), FFNN);
+
+    std::vector<float> act(INTER);
+    for (int j = 0; j < INTER; ++j) {
+        float g = gu_c[j];
+        float r = g > 0.f ? g : 0.f;
+        act[j] = r * r * gu_c[INTER + j];
     }
+    rmsnorm(act.data(), ln.ffn_sub.data(), act.data(), INTER);
+    std::vector<float> d_n(HIDDEN), d_c(HIDDEN);
+    nb.fc(0, 3, act.data(), 1, d_n.data());
+    cb.fc(0, 3, act.data(), 1, d_c.data());
+    cmpvec("down", d_c.data(), d_n.data(), HIDDEN);
+    std::vector<float> cpu_final(HIDDEN);
+    for (int i = 0; i < HIDDEN; ++i) cpu_final[i] = x1[i] + d_c[i];
+
+    // full NPU layer_forward on the same input
+    memset(w.x.data(), 0, w.x.size() * sizeof(float));
+    memcpy(w.x.data(), x0.data(), HIDDEN * sizeof(float));
+    g_pos = 0;
+    bool ok = layer_forward(0, 1, 0, nb);
+    std::vector<float> npu_final(w.x.begin(), w.x.begin() + HIDDEN);
+    if (ok) cmpvec("layer0_full", cpu_final.data(), npu_final.data(), HIDDEN);
+
+    memset(w.x.data(), 0, w.x.size() * sizeof(float));
     g_pos = 0;
     g_tok_hist.clear();
 }
