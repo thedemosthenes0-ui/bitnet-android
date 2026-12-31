@@ -1477,100 +1477,49 @@ static void run_verify() {
         }
     }
 
-    // --- Probe C: alternative weight encodings for the 2560-wide shapes ---
+    // --- Probe D: split-half (N=1280+1280) and pad (N=3584) workarounds with real weights ---
     {
-        auto alt_probe = [&](int K, int N, int M, int whichReal, int mode, const char* tag) {
-            // mode 0 = unsigned quant8 per-tensor weights (code 128+127*t, scale ws/127, zp 128)
-            // mode 1 = fp16 weights (value t*ws)
-            std::vector<int8_t> t((size_t)N * K, 0);
-            float ws = 0.5f;
-            if (whichReal >= 0) {
-                const CpuLayerW& cw = g_cpuw[0];
-                int N0 = cw.N[whichReal];
-                memcpy(t.data(), cw.w[whichReal].data(), (size_t)N0 * K);
-                ws = cw.sc[whichReal][0];
-            } else {
-                for (int n = 0; n < N; ++n)
-                    for (int k = 0; k < K; ++k)
-                        t[(size_t)n * K + k] = (int8_t)((((uint32_t)(n * 131 + k * 17)) % 3) - 1);
-            }
+        auto slice_probe = [&](int K, int whichReal, int rowOff, int Nrows, int Npad, const char* tag) {
+            std::vector<int8_t> fw((size_t)Npad * K, 0);
+            std::vector<float> fsc(Npad, 1.0f);
+            const CpuLayerW& cw = g_cpuw[0];
+            memcpy(fw.data(), cw.w[whichReal].data() + (size_t)rowOff * K, (size_t)Nrows * K);
+            for (int n = 0; n < Nrows; ++n) fsc[n] = cw.sc[whichReal][rowOff + n];
             std::vector<float> x(K);
-            for (int k = 0; k < K; ++k) x[k] = whichReal >= 0 ? (float)((k * 13) % 17 - 8) * 0.05f
-                                                              : (float)((k * 7) % 13 - 6) * 0.02f;
-            std::vector<float> exp(N, 0.f);
-            for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < K; ++k) x[k] = (float)((k * 13) % 17 - 8) * 0.05f;
+            std::vector<float> exp(Nrows, 0.f);
+            for (int n = 0; n < Nrows; ++n) {
                 double acc = 0;
-                const int8_t* wr = t.data() + (size_t)n * K;
+                const int8_t* wr = fw.data() + (size_t)n * K;
                 for (int k = 0; k < K; ++k) acc += (double)x[k] * wr[k];
-                exp[n] = (float)(acc * ws);
+                exp[n] = (float)(acc * fsc[n]);
             }
-            void* model = nullptr;
-            int rc = g_api.modelCreate(&model);
-            uint32_t dIn[2] = {(uint32_t)M, (uint32_t)K}, dW[2] = {(uint32_t)N, (uint32_t)K};
-            uint32_t dB[1] = {(uint32_t)N}, dOut[2] = {(uint32_t)M, (uint32_t)N};
-            OperandType tIn{N_TENSOR_FLOAT16, 2, dIn, 0.f, 0};
-            OperandType tWq{N_TENSOR_QUANT8_ASYMM, 2, dW, ws / 127.f, 128};
-            OperandType tWf{N_TENSOR_FLOAT16, 2, dW, 0.f, 0};
-            OperandType tB{N_TENSOR_FLOAT16, 1, dB, 0.f, 0};
-            OperandType tAct{N_INT32, 0, nullptr, 0.f, 0};
-            OperandType tOut{N_TENSOR_FLOAT16, 2, dOut, 0.f, 0};
-            rc |= g_api.modelAddOperand(model, &tIn);
-            rc |= g_api.modelAddOperand(model, mode == 0 ? &tWq : &tWf);
-            rc |= g_api.modelAddOperand(model, &tB);
-            rc |= g_api.modelAddOperand(model, &tAct);
-            rc |= g_api.modelAddOperand(model, &tOut);
-            if (mode == 0) {
-                std::vector<uint8_t> w8((size_t)N * K);
-                for (size_t i = 0; i < w8.size(); ++i) w8[i] = (uint8_t)(128 + 127 * (int)t[i]);
-                rc |= g_api.modelSetOperandValue(model, 1, w8.data(), w8.size());
+            NpuNet net;
+            bool okb = net_prepare(net, 16, K, Npad, fw.data(), fsc.data(), "", false, tag);
+            if (!okb) {
+                ev("{\"ev\":\"verify\",\"stage\":\"%s_compilefail\",\"cos\":-3,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
+                return;
+            }
+            for (int b = 0; b < net.M; ++b)
+                for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? x[k] : 0.f);
+            std::vector<float> got(Nrows, 0.f);
+            if (!net_run(net)) {
+                ev("{\"ev\":\"verify\",\"stage\":\"%s_runfail\",\"cos\":-4,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
             } else {
-                std::vector<uint16_t> w16((size_t)N * K);
-                for (size_t i = 0; i < w16.size(); ++i) w16[i] = f2h((float)t[i] * ws);
-                rc |= g_api.modelSetOperandValue(model, 1, w16.data(), w16.size() * 2);
+                for (int n = 0; n < Nrows; ++n) got[n] = h2f(net.out[n]);
+                cmpvec(tag, exp.data(), got.data(), Nrows);
             }
-            std::vector<uint16_t> zb(N, 0);
-            rc |= g_api.modelSetOperandValue(model, 2, zb.data(), zb.size() * 2);
-            int32_t zero = 0;
-            rc |= g_api.modelSetOperandValue(model, 3, &zero, sizeof(zero));
-            uint32_t ins[4] = {0, 1, 2, 3}, outs[1] = {4};
-            rc |= g_api.modelAddOperation(model, N_FULLY_CONNECTED, 4, ins, 1, outs);
-            uint32_t mi[1] = {0}, mo[1] = {4};
-            rc |= g_api.modelIdentifyIO(model, 1, mi, 1, mo);
-            rc |= g_api.modelFinish(model);
-            void* comp = nullptr;
-            void* exec = nullptr;
-            if (rc == 0) {
-                const void* devs[1] = {g_dev};
-                rc = g_api.compCreateForDevices(model, devs, 1, &comp);
-            }
-            if (rc == 0) rc = g_api.compFinish(comp);
-            if (rc == 0) rc = g_api.execCreate(comp, &exec);
-            if (rc != 0 || !exec) {
-                ev("{\"ev\":\"verify\",\"stage\":\"%s_rc%d\",\"cos\":-5,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag, rc);
-            } else {
-                std::vector<uint16_t> inb((size_t)M * K, 0), outb((size_t)M * N, 0);
-                for (int k = 0; k < K; ++k) inb[k] = f2h(x[k]);
-                int r1 = g_api.execSetInput(exec, 0, nullptr, inb.data(), inb.size() * 2);
-                int r2 = g_api.execSetOutput(exec, 0, nullptr, outb.data(), outb.size() * 2);
-                int r3 = g_api.execCompute(exec);
-                if (r1 || r2 || r3) {
-                    ev("{\"ev\":\"verify\",\"stage\":\"%s_run%d\",\"cos\":-6,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag, r1 ? r1 : (r2 ? r2 : r3));
-                } else {
-                    std::vector<float> got(N);
-                    for (int n = 0; n < N; ++n) got[n] = h2f(outb[n]);
-                    cmpvec(tag, exp.data(), got.data(), N);
-                }
-            }
-            if (exec) g_api.execFree(exec);
-            if (comp) g_api.compFree(comp);
-            if (model) g_api.modelFree(model);
+            net_release(net);
         };
-        alt_probe(2560, 2560, 16, 1, 0, "q8u_o2560");
-        alt_probe(6912, 2560, 16, 3, 0, "q8u_down2560");
-        alt_probe(2560, 2560, 16, -1, 0, "q8u_pat2560");
-        alt_probe(2560, 1280, 16, -1, 0, "q8u_pat1280");
-        alt_probe(2560, 2560, 16, 1, 1, "fp16_o2560");
-        alt_probe(6912, 2560, 16, 3, 1, "fp16_down2560");
+        for (int rep = 0; rep < 2; ++rep) {
+            char tg[64];
+            snprintf(tg, sizeof(tg), "o_h0_r%d", rep); slice_probe(2560, 1, 0, 1280, 1280, tg);
+            snprintf(tg, sizeof(tg), "o_h1_r%d", rep); slice_probe(2560, 1, 1280, 1280, 1280, tg);
+            snprintf(tg, sizeof(tg), "dn_h0_r%d", rep); slice_probe(6912, 3, 0, 1280, 1280, tg);
+            snprintf(tg, sizeof(tg), "dn_h1_r%d", rep); slice_probe(6912, 3, 1280, 1280, 1280, tg);
+            snprintf(tg, sizeof(tg), "o_p3584_r%d", rep); slice_probe(2560, 1, 0, 2560, 3584, tg);
+            snprintf(tg, sizeof(tg), "dn_p3584_r%d", rep); slice_probe(6912, 3, 0, 2560, 3584, tg);
+        }
     }
 
     memset(w.x.data(), 0, w.x.size() * sizeof(float));
