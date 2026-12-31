@@ -672,6 +672,269 @@ static void run_cache_test(const Api& g, void* dev) {
 }
 
 // ---------------------------------------------------------------------------
+// v0.9: memory footprint of compiled networks + cache variants
+// ---------------------------------------------------------------------------
+static void read_status_kb(long& rss, long& hwm) {
+    rss = hwm = -1;
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) rss = atol(line + 6);
+        if (strncmp(line, "VmHWM:", 6) == 0) hwm = atol(line + 6);
+    }
+    fclose(f);
+}
+static void memlog(const char* tag, long baseKb) {
+    long r = -1, h = -1;
+    read_status_kb(r, h);
+    emit("MEM2[%s] VmRSS=%ld kB VmHWM=%ld kB delta=%+ld kB", tag, r, h, r - baseKb);
+}
+
+struct HeldNet { void* model = nullptr; void* comp = nullptr; void* exec = nullptr; };
+
+// Builds a 1xK -> N fp16 FC (weights fp16 or int8 per-channel), compiles it on dev.
+// If cacheDir != nullptr, calls NeuronCompilation_setCaching(comp, cacheDir, token32).
+// Frees model after compile when keepModel=false. Returns comp (nullptr on failure).
+static void* build_fc_net(const Api& g, void* dev, uint32_t K, uint32_t N, bool int8w,
+                          bool keepModel, HeldNet* outHeld, const char* cacheDir,
+                          const uint8_t* token32, const char* label, int* outFinishRc = nullptr) {
+    if (outHeld) { outHeld->model = nullptr; outHeld->comp = nullptr; outHeld->exec = nullptr; }
+    if (outFinishRc) *outFinishRc = -99;
+    void* model = nullptr;
+    int rc = g.modelCreate(&model);
+    if (rc != 0) { emit("NET[%s]: modelCreate rc=%d", label, rc); return nullptr; }
+    uint32_t dIn[2] = {1, K}, dW[2] = {N, K}, dB[1] = {N}, dOut[2] = {1, N};
+    OperandType tIn{N_TENSOR_FLOAT16, 2, dIn, 0.f, 0};
+    OperandType tW{int8w ? N_TENSOR_QUANT8_SYMM_PER_CHANNEL : N_TENSOR_FLOAT16, 2, dW, 0.f, 0};
+    OperandType tB{N_TENSOR_FLOAT16, 1, dB, 0.f, 0};
+    OperandType tOut{N_TENSOR_FLOAT16, 2, dOut, 0.f, 0};
+    g.modelAddOperand(model, &tIn);
+    g.modelAddOperand(model, &tW);
+    g.modelAddOperand(model, &tB);
+    g.modelAddOperand(model, &tOut);
+    if (int8w) {
+        std::vector<int8_t> w(static_cast<size_t>(K) * N);
+        for (size_t i = 0; i < w.size(); ++i)
+            w[i] = static_cast<int8_t>(static_cast<int32_t>((i * 2654435761u) % 3) - 1);
+        std::vector<float> wsc(N, 0.02f);
+        g.modelSetOperandValue(model, 1, w.data(), w.size());
+        SymmPerChannelQuantParams pc{0, N, wsc.data()};
+        g.modelSetSymmPerChannel(model, 1, &pc);
+    } else {
+        std::vector<uint16_t> w(static_cast<size_t>(K) * N);
+        for (size_t i = 0; i < w.size(); ++i)
+            w[i] = float_to_half(static_cast<float>(static_cast<int>((i * 2654435761u) % 5) - 2) * 0.02f);
+        g.modelSetOperandValue(model, 1, w.data(), w.size() * 2);
+    }
+    {
+        std::vector<uint16_t> b(N, 0);
+        g.modelSetOperandValue(model, 2, b.data(), b.size() * 2);
+    }
+    uint32_t ins[3] = {0, 1, 2}, outs[1] = {3};
+    g.modelAddOperation(model, N_FULLY_CONNECTED, 3, ins, 1, outs);
+    uint32_t mi[1] = {0}, mo[1] = {3};
+    g.modelIdentifyIO(model, 1, mi, 1, mo);
+    int rmf = g.modelFinish(model);
+    if (rmf != 0) {
+        emit("NET[%s]: modelFinish rc=%d K=%u N=%u", label, rmf, K, N);
+        g.modelFree(model);
+        return nullptr;
+    }
+    void* comp = nullptr;
+    const void* devs[1] = {dev};
+    double t0 = now_ms();
+    int rcc = g.compCreateForDevices(model, devs, 1, &comp);
+    int rcs = -1;
+    if (rcc == 0) {
+        if (cacheDir) rcs = g.compSetCaching(comp, cacheDir, token32);
+        int rcf = g.compFinish(comp);
+        if (outFinishRc) *outFinishRc = rcf;
+        if (rcf != 0) {
+            emit("NET[%s]: compile FAILED create=%d setCaching=%d finish=%d time=%.1f ms (K=%u N=%u int8w=%d)",
+                 label, rcc, rcs, rcf, now_ms() - t0, K, N, int8w ? 1 : 0);
+            g.compFree(comp);
+            g.modelFree(model);
+            return nullptr;
+        }
+        emit("NET[%s]: compiled create=%d setCaching=%d finish=0 time=%.1f ms (K=%u N=%u int8w=%d)",
+             label, rcc, rcs, now_ms() - t0, K, N, int8w ? 1 : 0);
+    } else {
+        emit("NET[%s]: compCreate rc=%d", label, rcc);
+        g.modelFree(model);
+        return nullptr;
+    }
+    if (!keepModel) {
+        g.modelFree(model);
+        model = nullptr;
+    }
+    if (outHeld) { outHeld->model = model; outHeld->comp = comp; }
+    return comp;
+}
+
+static void run_mem_test(const Api& g, void* dev) {
+    long base = 0, h = 0;
+    read_status_kb(base, h);
+    emit("MEMTEST baseline VmRSS=%ld kB VmHWM=%ld kB", base, h);
+
+    // (1) does a compiled network still work after its model is freed?
+    {
+        HeldNet n;
+        void* comp = build_fc_net(g, dev, 2560, 3840, true, true, &n, nullptr, nullptr, "qkv_keepmodel");
+        memlog("qkv compiled (model kept)", base);
+        if (n.model) { g.modelFree(n.model); n.model = nullptr; }
+        memlog("qkv model freed", base);
+        if (comp) {
+            int re = g.execCreate(comp, &n.exec);
+            std::vector<uint16_t> in(2560, 0), out(3840, 0);
+            int r1 = g.execSetInput(n.exec, 0, nullptr, in.data(), in.size() * 2);
+            int r2 = g.execSetOutput(n.exec, 0, nullptr, out.data(), out.size() * 2);
+            double t = now_ms();
+            int r3 = g.execCompute(n.exec);
+            emit("MEMTEST qkv exec after modelFree: create=%d setIn=%d setOut=%d compute=%d time=%.2f ms",
+                 re, r1, r2, r3, now_ms() - t);
+            memlog("qkv +exec", base);
+            if (n.exec) g.execFree(n.exec);
+            g.compFree(comp);
+        }
+        memlog("qkv all freed", base);
+    }
+
+    // (2) one full BitNet layer of compiled networks (qkv, o, gateup, down)
+    {
+        const uint32_t ks[4] = {2560, 2560, 2560, 6912};
+        const uint32_t ns[4] = {3840, 2560, 13824, 2560};
+        const char* names[4] = {"qkv 2560x3840", "o 2560x2560", "gateup 2560x13824", "down 6912x2560"};
+        HeldNet layer[4];
+        int ok = 0;
+        for (int i = 0; i < 4; ++i) {
+            char tag[64]; snprintf(tag, sizeof(tag), "compile_l%d", i);
+            void* comp = build_fc_net(g, dev, ks[i], ns[i], true, false, &layer[i], nullptr, nullptr, tag);
+            if (comp) {
+                if (g.execCreate(comp, &layer[i].exec) != 0) layer[i].exec = nullptr;
+                ++ok;
+            }
+            char tag2[96]; snprintf(tag2, sizeof(tag2), "layer[%d] %s", i, names[i]);
+            memlog(tag2, base);
+        }
+        long r = 0, hw = 0;
+        read_status_kb(r, hw);
+        long delta = r - base;
+        emit("MEMTEST one-layer delta=%+ld kB (%d/4 nets) -> 30 layers projected %+ld kB = %.2f GB; lm_head separately",
+             delta, ok, delta * 30, delta * 30.0 / 1048576.0);
+        long steady = r;
+        for (int i = 0; i < 4; ++i) {
+            if (layer[i].exec) g.execFree(layer[i].exec);
+            if (layer[i].comp) g.compFree(layer[i].comp);
+            if (layer[i].model) g.modelFree(layer[i].model);
+        }
+        long r2 = 0; read_status_kb(r2, hw);
+        emit("MEMTEST layer freed: VmRSS=%ld kB (was %ld)", r2, steady);
+    }
+
+    // (3) lm_head standalone
+    {
+        HeldNet lm;
+        void* comp = build_fc_net(g, dev, 2560, 128256, true, true, &lm, nullptr, nullptr, "lmhead");
+        if (lm.model) { g.modelFree(lm.model); lm.model = nullptr; }
+        if (comp && g.execCreate(comp, &lm.exec) == 0) {
+            std::vector<uint16_t> in(2560, 0), out(128256, 0);
+            g.execSetInput(lm.exec, 0, nullptr, in.data(), in.size() * 2);
+            g.execSetOutput(lm.exec, 0, nullptr, out.data(), out.size() * 2);
+            for (int i = 0; i < 3; ++i) {
+                double t = now_ms();
+                int rc = g.execCompute(lm.exec);
+                emit("MEMTEST lmhead exec %d rc=%d %.2f ms", i, rc, now_ms() - t);
+            }
+            long r = 0, hw = 0; read_status_kb(r, hw);
+            emit("MEMTEST lmhead compiled+exec delta=%+ld kB (%.1f MB)", r - base, (r - base) / 1024.0);
+            g.execFree(lm.exec);
+        }
+        if (comp) g.compFree(comp);
+        memlog("lmhead freed", base);
+    }
+    log_mem("memtest end");
+}
+
+static void run_cache_variants(const Api& g, void* dev) {
+    if (!g.compSetCaching || !g.compGetNetworkSize || !g.compStoreNetwork || !g.modelRestore) {
+        emit("CACHEV: caching symbols missing"); return;
+    }
+    std::string dir = g_cacheDir.empty() ? "/data/local/tmp/npu_cache" : g_cacheDir;
+    mkdir(dir.c_str(), 0700);
+    std::string dirSub = dir + "/sub";
+    mkdir(dirSub.c_str(), 0700);
+    emit("CACHEV: dir=%s", dir.c_str());
+    auto tok = [](const char* s) { std::vector<uint8_t> v(32, 0); memcpy(v.data(), s, strlen(s) > 32 ? 32 : strlen(s)); return v; };
+    uint8_t zeroTok[32]; memset(zeroTok, 0, 32);
+    struct V { const char* label; uint32_t K, N; bool int8w; const char* dir; const char* tok; bool useCache; };
+    const V vs[] = {
+        {"fp16_512_ascii",       512,  256,  false, nullptr, nullptr, false}, // control, no cache
+        {"fp16_512_ascii_c",     512,  256,  false, "d", "bitnet-probe-cache-token-0000001", true},
+        {"fp16_512_zerotok_c",   512,  256,  false, "d", nullptr, true},
+        {"perch_512_ascii_c",    512,  256,  true,  "d", "bitnet-probe-cache-token-0000002", true},
+        {"perch_2560_ascii_c",   2560, 2560, true,  "d", "bitnet-probe-cache-token-0000003", true},
+        {"perch_2560_subdir_c",  2560, 2560, true,  "s", "bitnet-probe-cache-token-0000004", true},
+        {"perch_2560_nocache",   2560, 2560, true,  nullptr, nullptr, false},
+    };
+    void* held = nullptr; const char* heldLabel = nullptr;
+    for (const V& v : vs) {
+        const char* d = v.dir ? (v.dir[0] == 's' ? dirSub.c_str() : dir.c_str()) : nullptr;
+        const uint8_t* t = nullptr;
+        std::vector<uint8_t> tv; // keep token alive for the call
+        if (v.dir) {
+            if (v.tok) {
+                tv.assign(32, 0);
+                memcpy(tv.data(), v.tok, strlen(v.tok) > 32 ? 32 : strlen(v.tok));
+                t = tv.data();
+            } else {
+                t = zeroTok;
+            }
+        } else {
+            t = nullptr;
+        }
+        int frc = -99;
+        void* comp = build_fc_net(g, dev, v.K, v.N, v.int8w, false, nullptr, v.useCache ? d : nullptr, t, v.label, &frc);
+        if (comp && !held && v.useCache) { held = comp; heldLabel = v.label; comp = nullptr; }
+        if (comp) g.compFree(comp);
+        if (held) break; // first success: run store/restore test below
+    }
+    if (!held) { emit("CACHEV: no variant produced a cached compilation"); return; }
+    size_t nsz = 0;
+    int rcg = g.compGetNetworkSize(held, &nsz);
+    emit("CACHEV[%s]: getCompiledNetworkSize rc=%d size=%zu (%.1f MB)", heldLabel, rcg, nsz, nsz / 1048576.0);
+    if (rcg == 0 && nsz > 0) {
+        std::vector<uint8_t> buf(nsz);
+        int rcs = g.compStoreNetwork(held, buf.data(), nsz);
+        emit("CACHEV: storeCompiledNetwork rc=%d", rcs);
+        if (rcs == 0) {
+            void* model2 = nullptr; void* comp2 = nullptr;
+            double t0 = now_ms();
+            int rcr = g.modelRestore(&model2, &comp2, buf.data(), nsz);
+            emit("CACHEV: restore rc=%d model=%p comp=%p time=%.1f ms", rcr, model2, comp2, now_ms() - t0);
+            if (rcr == 0 && comp2) {
+                void* exec = nullptr;
+                int rce = g.execCreate(comp2, &exec);
+                emit("CACHEV: restored execCreate rc=%d", rce);
+                if (rce == 0) {
+                    std::vector<uint16_t> in(2560, 0), out(2560, 0);
+                    int r1 = g.execSetInput(exec, 0, nullptr, in.data(), in.size() * 2);
+                    int r2 = g.execSetOutput(exec, 0, nullptr, out.data(), out.size() * 2);
+                    double t1 = now_ms();
+                    int rcc = g.execCompute(exec);
+                    emit("CACHEV: restored compute rc=%d time=%.2f ms (set=%d,%d out0=%.6g)",
+                         rcc, now_ms() - t1, r1, r2, static_cast<double>(half_to_float(out[0])));
+                }
+                if (exec) g.execFree(exec);
+                if (comp2) g.compFree(comp2);
+                if (model2) g.modelFree(model2);
+            }
+        }
+    }
+    g.compFree(held);
+}
+
+// ---------------------------------------------------------------------------
 // Main probe
 // ---------------------------------------------------------------------------
 static void run_probe() {
@@ -794,9 +1057,13 @@ static void run_probe() {
         }
     }
 
-    // --- compiled-network caching / restore test (default + --only cache) ---
+    // --- compiled-network caching / restore variants ---
     if (dflt || only("cache")) {
-        run_cache_test(api, mdla);
+        run_cache_variants(api, mdla);
+    }
+    // --- memory footprint of compiled networks (default + --only mem) ---
+    if (dflt || only("mem")) {
+        run_mem_test(api, mdla);
     }
 
     // --- q8s_perch shapes (--only q8s) ---
