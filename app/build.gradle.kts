@@ -11,8 +11,8 @@ android {
         applicationId = "com.bitnet.android"
         minSdk = 31
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.23-split"
+        versionCode = 24
+        versionName = "0.24-splitfix"
 
         externalNativeBuild {
             cmake {

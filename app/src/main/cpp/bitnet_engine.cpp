@@ -597,7 +597,16 @@ static std::vector<int8_t> g_embed_q;   // [VOCAB][HIDDEN]
 static std::vector<float> g_embed_scale; // [VOCAB]
 
 struct LayerIdx { int qkv = 0, o = 1, gateup = 2, down = 3; };
-static NpuNet g_nets[N_LAYERS_MAX][4];
+// Some output widths (confirmed: N=2560 on Neuron 10.1.4 / mtk-mdla, o_proj and
+// down_proj) compile into nets that emit -inf/garbage at fixed output slots.
+// Splitting those rows across two 1280-wide nets gives exact results reliably.
+static bool g_split2560 = true;
+struct NpuFC {
+    int M = 0, K = 0, N = 0, parts = 0, partN = 0;
+    NpuNet part[2];
+    bool valid() const { return parts > 0 && part[0].valid() && (parts < 2 || part[1].valid()); }
+};
+static NpuFC g_nets[N_LAYERS_MAX][4];
 static NpuNet g_lmhead;
 static int g_layers = N_LAYERS_MAX;
 static int g_batch = 16;
@@ -719,19 +728,36 @@ static bool build_layer_net(int l, int which, int M, const char* netName, int K,
         CpuLayerW& cw = g_cpuw[l];
         cw.w[which] = w; cw.sc[which] = sc; cw.K[which] = K; cw.N[which] = N;
     }
-    char cachePath[512] = "";
-    if (g_cache_enabled && !g_cache_dir.empty())
-        snprintf(cachePath, sizeof(cachePath), "%s/l%02d_%s_b%d.net", g_cache_dir.c_str(), l, netName, M);
-    bool existed = cachePath[0] && file_exists(cachePath);
-    char label[64];
-    snprintf(label, sizeof(label), "l%02d_%s", l, netName);
-    double t0 = now_ms();
-    bool ok = net_prepare(g_nets[l][which], M, K, N, w.data(), sc.data(), cachePath, g_cache_enabled && M != 0, label);
-    double dt = now_ms() - t0;
-    if (!ok) return false;
-    if (existed) ++*restoredCount; else ++*compiledCount;
-    ev("{\"ev\":\"load\",\"layer\":%d,\"layers\":%d,\"net\":\"%s\",\"src\":\"%s\",\"ms\":%.1f,\"rss\":%ld}",
-       l + 1, g_layers, netName, existed ? "cache" : "compile", dt, read_rss_kb());
+    NpuFC& fc = g_nets[l][which];
+    fc.M = M; fc.K = K; fc.N = N;
+    int parts = (g_split2560 && (which == 1 || which == 3) && N == HIDDEN) ? 2 : 1;
+    fc.parts = parts;
+    fc.partN = N / parts;
+    for (int p = 0; p < parts; ++p) {
+        int pn = fc.partN;
+        char cachePath[512] = "";
+        if (g_cache_enabled && !g_cache_dir.empty()) {
+            if (parts > 1)
+                snprintf(cachePath, sizeof(cachePath), "%s/l%02d_%s_p%d_b%d.net", g_cache_dir.c_str(), l, netName, p, M);
+            else
+                snprintf(cachePath, sizeof(cachePath), "%s/l%02d_%s_b%d.net", g_cache_dir.c_str(), l, netName, M);
+        }
+        bool existed = cachePath[0] && file_exists(cachePath);
+        char label[80];
+        if (parts > 1) snprintf(label, sizeof(label), "l%02d_%s_p%d", l, netName, p);
+        else snprintf(label, sizeof(label), "l%02d_%s", l, netName);
+        double t0 = now_ms();
+        bool ok = net_prepare(fc.part[p], M, K, pn, w.data() + (size_t)p * pn * K, sc.data() + (size_t)p * pn,
+                              cachePath, g_cache_enabled && M != 0, label);
+        double dt = now_ms() - t0;
+        if (!ok) return false;
+        if (existed) ++*restoredCount; else ++*compiledCount;
+        char netLabel[80];
+        if (parts > 1) snprintf(netLabel, sizeof(netLabel), "%s/%d", netName, p + 1);
+        else snprintf(netLabel, sizeof(netLabel), "%s", netName);
+        ev("{\"ev\":\"load\",\"layer\":%d,\"layers\":%d,\"net\":\"%s\",\"src\":\"%s\",\"ms\":%.1f,\"rss\":%ld}",
+           l + 1, g_layers, netLabel, existed ? "cache" : "compile", dt, read_rss_kb());
+    }
     return true;
 }
 
@@ -903,26 +929,28 @@ static std::vector<float> g_actbuf;
 
 struct NpuBackend : Backend {
     bool fc(int layer, int which, const float* in, int B, float* out) override {
-        NpuNet& n = g_nets[layer][which];
-        if (!n.valid()) return false;
-        const int K = n.K, N = n.N;
+        NpuFC& f = g_nets[layer][which];
+        if (!f.valid()) return false;
+        const int K = f.K, N = f.N, pn = f.partN;
         if ((int)g_actbuf.size() < K) g_actbuf.resize(K);
-        // inputs
-        for (int b = 0; b < B; ++b) {
-            quant_act_row(in + (size_t)b * K, K, g_actbuf.data());
-            uint16_t* dst = n.in.data() + (size_t)b * K;
-            for (int k = 0; k < K; ++k) dst[k] = f2h(g_actbuf[k]);
-        }
-        // zero pad rows
-        if (B < n.M) {
-            size_t zs = (size_t)B * K;
-            memset(n.in.data() + zs, 0, (n.in.size() - zs) * 2);
-        }
-        if (!net_run(n)) return false;
-        for (int b = 0; b < B; ++b) {
-            const uint16_t* src = n.out.data() + (size_t)b * N;
-            float* dst = out + (size_t)b * N;
-            for (int j = 0; j < N; ++j) dst[j] = h2f(src[j]);
+        for (int p = 0; p < f.parts; ++p) {
+            NpuNet& n = f.part[p];
+            for (int b = 0; b < B; ++b) {
+                quant_act_row(in + (size_t)b * K, K, g_actbuf.data());
+                uint16_t* dst = n.in.data() + (size_t)b * K;
+                for (int k = 0; k < K; ++k) dst[k] = f2h(g_actbuf[k]);
+            }
+            // zero pad rows
+            if (B < n.M) {
+                size_t zs = (size_t)B * K;
+                memset(n.in.data() + zs, 0, (n.in.size() - zs) * 2);
+            }
+            if (!net_run(n)) return false;
+            for (int b = 0; b < B; ++b) {
+                const uint16_t* src = n.out.data() + (size_t)b * pn;
+                float* dst = out + (size_t)b * N + (size_t)p * pn;
+                for (int j = 0; j < pn; ++j) dst[j] = h2f(src[j]);
+            }
         }
         return true;
     }
@@ -1433,16 +1461,19 @@ static void run_verify() {
     // --- Probe A: loaded nets with constant-1 input (tests weights+scales alone) ---
     {
         auto ones_probe = [&](int which, const char* tag) {
-            NpuNet& net = g_nets[0][which];
-            const int K = net.K, N = net.N;
-            for (int b = 0; b < net.M; ++b)
-                for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? 1.0f : 0.0f);
+            NpuFC& f = g_nets[0][which];
+            const int K = f.K, N = f.N, pn = f.partN;
             std::vector<float> got(N, 0.f);
-            if (!net_run(net)) {
-                ev("{\"ev\":\"verify\",\"stage\":\"%s_ones\",\"cos\":-2,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
-                return;
+            for (int p = 0; p < f.parts; ++p) {
+                NpuNet& net = f.part[p];
+                for (int b = 0; b < net.M; ++b)
+                    for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? 1.0f : 0.0f);
+                if (!net_run(net)) {
+                    ev("{\"ev\":\"verify\",\"stage\":\"%s_ones\",\"cos\":-2,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
+                    return;
+                }
+                for (int n = 0; n < pn; ++n) got[p * pn + n] = h2f(net.out[n]);
             }
-            for (int n = 0; n < N; ++n) got[n] = h2f(net.out[n]);
             const CpuLayerW& cw = g_cpuw[0];
             std::vector<float> exp(N, 0.f);
             for (int n = 0; n < N; ++n) {
@@ -1474,51 +1505,6 @@ static void run_verify() {
                 }
                 cmpvec("lmhead_ones", exp.data(), got.data(), N);
             }
-        }
-    }
-
-    // --- Probe D: split-half (N=1280+1280) and pad (N=3584) workarounds with real weights ---
-    {
-        auto slice_probe = [&](int K, int whichReal, int rowOff, int Nrows, int Npad, const char* tag) {
-            std::vector<int8_t> fw((size_t)Npad * K, 0);
-            std::vector<float> fsc(Npad, 1.0f);
-            const CpuLayerW& cw = g_cpuw[0];
-            memcpy(fw.data(), cw.w[whichReal].data() + (size_t)rowOff * K, (size_t)Nrows * K);
-            for (int n = 0; n < Nrows; ++n) fsc[n] = cw.sc[whichReal][rowOff + n];
-            std::vector<float> x(K);
-            for (int k = 0; k < K; ++k) x[k] = (float)((k * 13) % 17 - 8) * 0.05f;
-            std::vector<float> exp(Nrows, 0.f);
-            for (int n = 0; n < Nrows; ++n) {
-                double acc = 0;
-                const int8_t* wr = fw.data() + (size_t)n * K;
-                for (int k = 0; k < K; ++k) acc += (double)x[k] * wr[k];
-                exp[n] = (float)(acc * fsc[n]);
-            }
-            NpuNet net;
-            bool okb = net_prepare(net, 16, K, Npad, fw.data(), fsc.data(), "", false, tag);
-            if (!okb) {
-                ev("{\"ev\":\"verify\",\"stage\":\"%s_compilefail\",\"cos\":-3,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
-                return;
-            }
-            for (int b = 0; b < net.M; ++b)
-                for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? x[k] : 0.f);
-            std::vector<float> got(Nrows, 0.f);
-            if (!net_run(net)) {
-                ev("{\"ev\":\"verify\",\"stage\":\"%s_runfail\",\"cos\":-4,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
-            } else {
-                for (int n = 0; n < Nrows; ++n) got[n] = h2f(net.out[n]);
-                cmpvec(tag, exp.data(), got.data(), Nrows);
-            }
-            net_release(net);
-        };
-        for (int rep = 0; rep < 2; ++rep) {
-            char tg[64];
-            snprintf(tg, sizeof(tg), "o_h0_r%d", rep); slice_probe(2560, 1, 0, 1280, 1280, tg);
-            snprintf(tg, sizeof(tg), "o_h1_r%d", rep); slice_probe(2560, 1, 1280, 1280, 1280, tg);
-            snprintf(tg, sizeof(tg), "dn_h0_r%d", rep); slice_probe(6912, 3, 0, 1280, 1280, tg);
-            snprintf(tg, sizeof(tg), "dn_h1_r%d", rep); slice_probe(6912, 3, 1280, 1280, 1280, tg);
-            snprintf(tg, sizeof(tg), "o_p3584_r%d", rep); slice_probe(2560, 1, 0, 2560, 3584, tg);
-            snprintf(tg, sizeof(tg), "dn_p3584_r%d", rep); slice_probe(6912, 3, 0, 2560, 3584, tg);
         }
     }
 
@@ -1583,6 +1569,7 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--verify") == 0) g_verify = true;
         else if (strcmp(a, "--compile-only") == 0) compileOnly = true;
         else if (strcmp(a, "--nocache") == 0) g_cache_enabled = false;
+        else if (strcmp(a, "--nosplit") == 0) g_split2560 = false;
     }
     if (g_batch < 1) g_batch = 1;
     if (g_batch > 64) g_batch = 64;
