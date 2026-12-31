@@ -1125,6 +1125,15 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             String src = o.optString("src", "");
             double ms = o.optDouble("ms", 0);
             ui.post(() -> updateLoadProgress(net, layer, src, ms));
+        } else if ("cache".equals(ev)) {
+            final String line = "CACHE restored=" + o.optInt("restored") + " compiled=" + o.optInt("compiled")
+                    + " store_ok=" + o.optInt("store_ok") + " store_fail=" + o.optInt("store_fail")
+                    + " restore_fail=" + o.optInt("restore_fail") + " err=" + o.optString("err", "")
+                    + " dir=" + o.optString("dir", "");
+            ui.post(() -> {
+                diagText.append("\n").append(line);
+                refreshWelcomeDiag();
+            });
         } else if ("verify".equals(ev)) {
             String extra = o.has("text") ? " cnt=" + o.optInt("count", 0) + " [" + o.optString("text", "") + "]" : "";
             final String line = o.optString("stage", o.optString("after", "?"))

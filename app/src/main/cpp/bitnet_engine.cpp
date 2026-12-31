@@ -456,12 +456,17 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
                 int re = g_api.execCreate(comp, &exec);
                 if (re == 0 && exec) {
                     net.model = model; net.comp = comp; net.exec = exec;
+                    g_cache_restored++;
                     buf.clear(); buf.shrink_to_fit();
                     return true;
                 }
+                g_cache_restore_fail++;
+                snprintf(g_cache_last_err, sizeof(g_cache_last_err), "execCreate rc=%d sz=%zu", re, buf.size());
                 if (comp) g_api.compFree(comp);
                 if (model) g_api.modelFree(model);
             } else {
+                g_cache_restore_fail++;
+                snprintf(g_cache_last_err, sizeof(g_cache_last_err), "restore rc=%d comp=%p sz=%zu", rc, comp, buf.size());
                 if (comp) g_api.compFree(comp);
                 if (model) g_api.modelFree(model);
             }
@@ -528,11 +533,24 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
     // 3. store compiled network for next launch
     if (allowCache && !cacheFile.empty()) {
         size_t nsz = 0;
-        if (g_api.compGetNetworkSize(comp, &nsz) == 0 && nsz > 0) {
+        int grc = g_api.compGetNetworkSize(comp, &nsz);
+        if (grc == 0 && nsz > 0) {
             std::vector<uint8_t> buf(nsz);
-            if (g_api.compStoreNetwork(comp, buf.data(), nsz) == 0) {
-                write_file_atomic(cacheFile, buf.data(), nsz);
+            int src = g_api.compStoreNetwork(comp, buf.data(), nsz);
+            if (src == 0) {
+                if (write_file_atomic(cacheFile, buf.data(), nsz)) {
+                    g_cache_store_ok++;
+                } else {
+                    g_cache_store_fail++;
+                    snprintf(g_cache_last_err, sizeof(g_cache_last_err), "write %s sz=%zu", cacheFile.c_str(), nsz);
+                }
+            } else {
+                g_cache_store_fail++;
+                snprintf(g_cache_last_err, sizeof(g_cache_last_err), "store rc=%d sz=%zu", src, nsz);
             }
+        } else {
+            g_cache_store_fail++;
+            snprintf(g_cache_last_err, sizeof(g_cache_last_err), "getsize rc=%d sz=%zu", grc, nsz);
         }
     }
     return true;
@@ -589,6 +607,8 @@ static CpuLayerW g_cpuw[N_LAYERS_MAX];
 // ---------------------------------------------------------------------------
 static std::string g_model_path, g_cache_dir;
 static bool g_cache_enabled = true;
+static int g_cache_restored = 0, g_cache_compiled = 0, g_cache_store_ok = 0, g_cache_store_fail = 0, g_cache_restore_fail = 0;
+static char g_cache_last_err[256] = "";
 
 static bool load_norms() {
     char nm[128];
@@ -809,6 +829,8 @@ static bool engine_load() {
         if (!load_layer(l, &restored, &compiled)) return false;
     }
     if (!load_lmhead(&restored, &compiled)) return false;
+    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"err\":\"%s\"}",
+       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_last_err);
     size_t kv = (size_t)g_layers * g_ctx * KVDIM;
     g_kcache.assign(kv, 0);
     g_vcache.assign(kv, 0);
@@ -1423,27 +1445,49 @@ static void run_verify() {
         ones_probe(1, "o_ones");
         ones_probe(2, "gateup_ones");
         ones_probe(3, "down_ones");
+        // lm_head (N=128256) with ones input
+        {
+            NpuNet& net = g_lmhead;
+            const int K = net.K, N = net.N;
+            for (int k = 0; k < K; ++k) net.in[k] = f2h(1.0f);
+            std::vector<float> got(N, 0.f);
+            if (net_run(net)) {
+                for (int n = 0; n < N; ++n) got[n] = h2f(net.out[n]);
+                std::vector<float> exp(N, 0.f);
+                for (int n = 0; n < N; ++n) {
+                    const int8_t* wr = g_embed_q.data() + (size_t)n * K;
+                    int acc = 0;
+                    for (int k = 0; k < K; ++k) acc += wr[k];
+                    exp[n] = (float)acc * g_embed_scale[n];
+                }
+                cmpvec("lmhead_ones", exp.data(), got.data(), N);
+            }
+        }
     }
 
-    // --- Probe B: fresh ad-hoc nets (no cache) with pattern weights ---
+    // --- Probe B: fresh ad-hoc nets (no cache), output-width sweep ---
     {
-        auto fresh_probe = [&](int K, int N, int M, bool real, int whichReal, const char* tag) {
-            std::vector<int8_t> fw((size_t)N * K);
-            std::vector<float> fsc(N, 0.5f);
-            if (real) {
+        auto fresh_probe = [&](int K, int N, int M, int whichReal, const char* tag) {
+            std::vector<int8_t> fw((size_t)N * K, 0);
+            std::vector<float> fsc(N, 1.0f);
+            int N0 = 0;
+            if (whichReal >= 0) {
                 const CpuLayerW& cw = g_cpuw[0];
-                fw = cw.w[whichReal];
-                fsc = cw.sc[whichReal];
+                N0 = cw.N[whichReal];
+                memcpy(fw.data(), cw.w[whichReal].data(), (size_t)N0 * K);
+                for (int n = 0; n < N0; ++n) fsc[n] = cw.sc[whichReal][n];
             } else {
+                N0 = N;
                 for (int n = 0; n < N; ++n)
                     for (int k = 0; k < K; ++k)
                         fw[(size_t)n * K + k] = (int8_t)((((uint32_t)(n * 131 + k * 17)) % 3) - 1);
+                for (int n = 0; n < N; ++n) fsc[n] = 0.5f;
             }
             std::vector<float> x(K);
-            for (int k = 0; k < K; ++k) x[k] = real ? (float)((k * 13) % 17 - 8) * 0.05f
-                                                    : (float)((k * 7) % 13 - 6) * 0.02f;
-            std::vector<float> exp(N, 0.f);
-            for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < K; ++k) x[k] = whichReal >= 0 ? (float)((k * 13) % 17 - 8) * 0.05f
+                                                              : (float)((k * 7) % 13 - 6) * 0.02f;
+            std::vector<float> exp(N0, 0.f);
+            for (int n = 0; n < N0; ++n) {
                 double acc = 0;
                 const int8_t* wr = fw.data() + (size_t)n * K;
                 for (int k = 0; k < K; ++k) acc += (double)x[k] * wr[k];
@@ -1457,20 +1501,29 @@ static void run_verify() {
             }
             for (int b = 0; b < net.M; ++b)
                 for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? x[k] : 0.f);
-            std::vector<float> got(N, 0.f);
+            std::vector<float> got(N0, 0.f);
             if (!net_run(net)) {
                 ev("{\"ev\":\"verify\",\"stage\":\"%s\",\"cos\":-4,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
             } else {
-                for (int n = 0; n < N; ++n) got[n] = h2f(net.out[n]);
-                cmpvec(tag, exp.data(), got.data(), N);
+                for (int n = 0; n < N0; ++n) got[n] = h2f(net.out[n]);
+                cmpvec(tag, exp.data(), got.data(), N0);
             }
             net_release(net);
         };
-        fresh_probe(2560, 2560, 1, false, 0, "fresh_2560x2560_m1");
-        fresh_probe(2560, 2560, 16, false, 0, "fresh_2560x2560_m16");
-        fresh_probe(2560, 3840, 16, false, 0, "fresh_2560x3840_m16");
-        fresh_probe(6912, 2560, 16, false, 0, "fresh_6912x2560_m16");
-        fresh_probe(2560, 2560, 16, true, 1, "fresh_o_real_m16");
+        fresh_probe(2560, 512, 16, -1, "N0512_k2560");
+        fresh_probe(2560, 1024, 16, -1, "N1024_k2560");
+        fresh_probe(2560, 1280, 16, -1, "N1280_k2560");
+        fresh_probe(2560, 1536, 16, -1, "N1536_k2560");
+        fresh_probe(2560, 2048, 16, -1, "N2048_k2560");
+        fresh_probe(2560, 2816, 16, -1, "N2816_k2560");
+        fresh_probe(2560, 3072, 16, -1, "N3072_k2560");
+        fresh_probe(2560, 3584, 16, -1, "N3584_k2560");
+        fresh_probe(2560, 5120, 16, -1, "N5120_k2560");
+        fresh_probe(6912, 1280, 16, -1, "N1280_k6912");
+        fresh_probe(6912, 3072, 16, -1, "N3072_k6912");
+        fresh_probe(2560, 2816, 16, 1, "o_pad2816");
+        fresh_probe(2560, 3072, 16, 1, "o_pad3072");
+        fresh_probe(6912, 3072, 16, 3, "down_pad3072");
     }
 
     memset(w.x.data(), 0, w.x.size() * sizeof(float));
