@@ -410,6 +410,9 @@ struct NpuNet {
     bool valid() const { return exec != nullptr; }
 };
 
+static int g_cache_restored = 0, g_cache_compiled = 0, g_cache_store_ok = 0, g_cache_store_fail = 0, g_cache_restore_fail = 0;
+static char g_cache_last_err[256] = "";
+
 static bool file_exists(const std::string& p) {
     struct stat st;
     return stat(p.c_str(), &st) == 0 && st.st_size > 0;
@@ -607,8 +610,6 @@ static CpuLayerW g_cpuw[N_LAYERS_MAX];
 // ---------------------------------------------------------------------------
 static std::string g_model_path, g_cache_dir;
 static bool g_cache_enabled = true;
-static int g_cache_restored = 0, g_cache_compiled = 0, g_cache_store_ok = 0, g_cache_store_fail = 0, g_cache_restore_fail = 0;
-static char g_cache_last_err[256] = "";
 
 static bool load_norms() {
     char nm[128];
