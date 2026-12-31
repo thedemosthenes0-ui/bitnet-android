@@ -38,6 +38,7 @@ public class MainActivity extends Activity {
     private TextView status;
     private TextView output;
     private Button runButton;
+    private final java.util.List<Button> modeButtons = new java.util.ArrayList<>();
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
     @Override
@@ -82,14 +83,33 @@ public class MainActivity extends Activity {
         status.setPadding(0, dp(6), 0, dp(10));
         root.addView(status);
 
-        runButton = new Button(this);
-        runButton.setText("RUN NPU PROBE");
-        runButton.setAllCaps(true);
-        runButton.setTextColor(Color.parseColor("#0E0F11"));
-        runButton.setBackgroundColor(Color.parseColor("#E8EAED"));
-        runButton.setTypeface(Typeface.create(FONT_MONO, Typeface.BOLD));
-        root.addView(runButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
+        LinearLayout buttonRow = new LinearLayout(this);
+        buttonRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] modes = {
+                {"SHAPES", "--only", "fp16shapes"},
+                {"CACHE", "--only", "cache"},
+                {"MEM", "--only", "mem"},
+                {"ALL", },
+        };
+        for (String[] m : modes) {
+            Button b = new Button(this);
+            b.setText(m[0]);
+            b.setAllCaps(true);
+            b.setTextColor(Color.parseColor("#0E0F11"));
+            b.setBackgroundColor(Color.parseColor("#E8EAED"));
+            b.setTypeface(Typeface.create(FONT_MONO, Typeface.BOLD));
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            b.setPadding(dp(2), 0, dp(2), 0);
+            final String[] extra = java.util.Arrays.copyOfRange(m, 1, m.length);
+            b.setOnClickListener(v -> runProbe(extra));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+            lp.setMargins(dp(2), 0, dp(2), 0);
+            buttonRow.addView(b, lp);
+            modeButtons.add(b);
+            if (m[0].equals("ALL")) runButton = b;
+        }
+        root.addView(buttonRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -203,12 +223,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void runProbe() {
-        runButton.setEnabled(false);
-        status.setText("running NPU probe on mtk-mdla ...");
+    private void runProbe(String... extra) {
+        for (Button b : modeButtons) b.setEnabled(false);
+        status.setText("running NPU probe on mtk-mdla " + java.util.Arrays.toString(extra) + " ...");
         output.setText("");
         final long t0 = System.currentTimeMillis();
-        trace("runProbe queued");
+        trace("runProbe queued extra=" + java.util.Arrays.toString(extra));
         executor.execute(() -> {
             StringBuilder sb = new StringBuilder();
             String summary;
@@ -222,8 +242,11 @@ public class MainActivity extends Activity {
                 } else {
                     File cacheDir = new File(getCacheDir(), "npu_cache");
                     cacheDir.mkdirs();
-                    ProcessBuilder pb = new ProcessBuilder(cli.getAbsolutePath(),
-                            "--cachedir", cacheDir.getAbsolutePath());
+                    java.util.List<String> cmd = new java.util.ArrayList<>();
+                    cmd.add(cli.getAbsolutePath());
+                    cmd.add("--cachedir"); cmd.add(cacheDir.getAbsolutePath());
+                    for (String a : extra) cmd.add(a);
+                    ProcessBuilder pb = new ProcessBuilder(cmd);
                     pb.redirectErrorStream(true);
                     Process p = pb.start();
                     BufferedReader br = new BufferedReader(
@@ -256,7 +279,7 @@ public class MainActivity extends Activity {
             final String fsum = summary;
             runOnUiThread(() -> {
                 status.setText("done in " + secs + "s — " + fsum);
-                runButton.setEnabled(true);
+                for (Button b : modeButtons) b.setEnabled(true);
             });
         });
     }
