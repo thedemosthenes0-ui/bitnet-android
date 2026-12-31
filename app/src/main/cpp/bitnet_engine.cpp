@@ -1,0 +1,1336 @@
+// bitnet_engine.cpp — native NPU inference engine for Microsoft BitNet b1.58 2B4T
+// on MediaTek Dimensity 9500 (MT6993, NPU 990 / mtk-mdla) via the Neuron Adapter API
+// (libneuronusdk_adapter.10.mtk.so, Neuron 10.1.4).
+//
+// Hybrid design: every linear projection runs on the NPU as FLOAT16 in x
+// QUANT8_SYMM_PER_CHANNEL (int8 rows, per-output-channel fp32 scale) -> FLOAT16
+// (validated to 5e-7 abs err, ~0.4-1.0 ms per projection at M=16). RMSNorm, RoPE,
+// attention, ReLU^2 and sampling run on the CPU.
+//
+// Runs as an isolated child process (static libc++); line protocol on stdin/stdout.
+//   stdin:  {"cmd":"gen", ...} / {"cmd":"stop"} / {"cmd":"reset"} / {"cmd":"quit"}
+//   stdout: {"ev":"load"|"loaded"|"prefill"|"tok"|"done"|"error"|"verify", ...}
+
+#include <cstdio>
+#include <cstdarg>
+#include <cstdlib>
+#include <iostream>
+#include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <ctime>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
+#include <atomic>
+#include <chrono>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <dlfcn.h>
+#include <android/log.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static const char* TAG = "BitNetEngine";
+
+// ---------------------------------------------------------------------------
+// Model architecture constants (BitNet b1.58 2B4T, config.json)
+// ---------------------------------------------------------------------------
+static const int N_LAYERS_MAX = 30;
+static const int HIDDEN = 2560;
+static const int INTER = 6912;
+static const int NHEADS = 20;
+static const int NKV = 5;
+static const int HD = 128;
+static const int KVDIM = NKV * HD;      // 640
+static const int QKVN = HIDDEN + 2 * KVDIM; // 3840
+static const int FFNN = 2 * INTER;      // 13824
+static const int VOCAB = 128256;
+static const float RMS_EPS = 1e-5f;
+static const float ROPE_THETA = 500000.0f;
+static const int GQA_REP = NHEADS / NKV; // 4
+static const float ATTN_SCALE = 1.0f / 11.313708498984761f; // 1/sqrt(128)
+
+// ---------------------------------------------------------------------------
+// Small utilities
+// ---------------------------------------------------------------------------
+static double now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+static long read_rss_kb() {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    long rss = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) rss = atol(line + 6);
+    }
+    fclose(f);
+    return rss;
+}
+static void out_line(const std::string& s) {
+    fputs(s.c_str(), stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
+static void ev(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ev(const char* fmt, ...) {
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    out_line(buf);
+    __android_log_print(ANDROID_LOG_INFO, TAG, "%s", buf);
+}
+static std::string json_escape(const std::string& in) {
+    std::string o;
+    o.reserve(in.size() + 8);
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b;
+                } else o += (char)c;
+        }
+    }
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// Neuron Adapter API (subset)
+// ---------------------------------------------------------------------------
+enum {
+    N_FLOAT32 = 0, N_INT32 = 1, N_UINT32 = 2, N_TENSOR_FLOAT32 = 3, N_TENSOR_INT32 = 4,
+    N_TENSOR_QUANT8_ASYMM = 5, N_BOOL = 6, N_TENSOR_QUANT16_SYMM = 7,
+    N_TENSOR_FLOAT16 = 8, N_TENSOR_BOOL8 = 9, N_FLOAT16 = 10,
+    N_TENSOR_QUANT8_SYMM_PER_CHANNEL = 11,
+};
+enum { N_FULLY_CONNECTED = 9 };
+
+struct OperandType {
+    int32_t type;
+    uint32_t dimensionCount;
+    const uint32_t* dimensions;
+    float scale;
+    int32_t zeroPoint;
+};
+struct SymmPerChannelQuantParams {
+    uint32_t channelDim;
+    uint32_t scaleCount;
+    const float* scales;
+};
+struct NApi {
+    void* handle = nullptr;
+    int (*getDeviceCount)(uint32_t*) = nullptr;
+    int (*getDevice)(uint32_t, void**) = nullptr;
+    int (*deviceGetName)(const void*, const char**) = nullptr;
+    int (*modelCreate)(void**) = nullptr;
+    void (*modelFree)(void*) = nullptr;
+    int (*modelAddOperand)(void*, const OperandType*) = nullptr;
+    int (*modelSetOperandValue)(void*, int32_t, const void*, size_t) = nullptr;
+    int (*modelSetSymmPerChannel)(void*, int32_t, const SymmPerChannelQuantParams*) = nullptr;
+    int (*modelAddOperation)(void*, int32_t, uint32_t, const uint32_t*, uint32_t, const uint32_t*) = nullptr;
+    int (*modelIdentifyIO)(void*, uint32_t, const uint32_t*, uint32_t, const uint32_t*) = nullptr;
+    int (*modelFinish)(void*) = nullptr;
+    int (*compCreateForDevices)(void*, const void* const*, uint32_t, void**) = nullptr;
+    int (*compFinish)(void*) = nullptr;
+    void (*compFree)(void*) = nullptr;
+    int (*compGetNetworkSize)(void*, size_t*) = nullptr;
+    int (*compStoreNetwork)(void*, void*, size_t) = nullptr;
+    int (*modelRestore)(void**, void**, const void*, size_t) = nullptr;
+    int (*execCreate)(void*, void**) = nullptr;
+    void (*execFree)(void*) = nullptr;
+    int (*execSetInput)(void*, int32_t, const void*, const void*, size_t) = nullptr;
+    int (*execSetOutput)(void*, int32_t, const void*, void*, size_t) = nullptr;
+    int (*execCompute)(void*) = nullptr;
+};
+
+static bool api_load(NApi& a) {
+    const char* cands[] = {
+        "libneuronusdk_adapter.10.mtk.so",
+        "/system_ext/lib64/libneuronusdk_adapter.10.mtk.so",
+        "libneuronusdk_adapter.9.mtk.so",
+        "/system_ext/lib64/libneuronusdk_adapter.9.mtk.so",
+        "libneuronusdk_adapter.mtk.so",
+    };
+    for (const char* c : cands) {
+        void* h = dlopen(c, RTLD_NOW | RTLD_GLOBAL);
+        if (h) { a.handle = h; break; }
+    }
+    if (!a.handle) return false;
+    void* h = a.handle;
+#define LOAD(field, name) \
+    a.field = reinterpret_cast<decltype(a.field)>(dlsym(h, name)); \
+    if (!a.field) { ev("{\"ev\":\"error\",\"msg\":\"missing symbol " name "\"}"); return false; }
+    LOAD(getDeviceCount, "Neuron_getDeviceCount");
+    LOAD(getDevice, "Neuron_getDevice");
+    LOAD(deviceGetName, "NeuronDevice_getName");
+    LOAD(modelCreate, "NeuronModel_create");
+    LOAD(modelFree, "NeuronModel_free");
+    LOAD(modelAddOperand, "NeuronModel_addOperand");
+    LOAD(modelSetOperandValue, "NeuronModel_setOperandValue");
+    LOAD(modelSetSymmPerChannel, "NeuronModel_setOperandSymmPerChannelQuantParams");
+    LOAD(modelAddOperation, "NeuronModel_addOperation");
+    LOAD(modelIdentifyIO, "NeuronModel_identifyInputsAndOutputs");
+    LOAD(modelFinish, "NeuronModel_finish");
+    LOAD(compCreateForDevices, "NeuronCompilation_createForDevices");
+    LOAD(compFinish, "NeuronCompilation_finish");
+    LOAD(compFree, "NeuronCompilation_free");
+    LOAD(compGetNetworkSize, "NeuronCompilation_getCompiledNetworkSize");
+    LOAD(compStoreNetwork, "NeuronCompilation_storeCompiledNetwork");
+    LOAD(modelRestore, "NeuronModel_restoreFromCompiledNetwork");
+    LOAD(execCreate, "NeuronExecution_create");
+    LOAD(execFree, "NeuronExecution_free");
+    LOAD(execSetInput, "NeuronExecution_setInput");
+    LOAD(execSetOutput, "NeuronExecution_setOutput");
+    LOAD(execCompute, "NeuronExecution_compute");
+#undef LOAD
+    return true;
+}
+
+static NApi g_api;
+static void* g_dev = nullptr;
+
+// ---------------------------------------------------------------------------
+// fp16 helpers (aarch64 __fp16)
+// ---------------------------------------------------------------------------
+static inline uint16_t f2h(float f) {
+    __fp16 h = static_cast<__fp16>(f);
+    uint16_t u;
+    memcpy(&u, &h, 2);
+    return u;
+}
+static inline float h2f(uint16_t u) {
+    __fp16 h;
+    memcpy(&h, &u, 2);
+    return static_cast<float>(h);
+}
+static inline float bf16_to_f32(const uint8_t* p) {
+    uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+    u <<= 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+// ---------------------------------------------------------------------------
+// Safetensors model access (mmap + header parse)
+// ---------------------------------------------------------------------------
+struct TensorInfo { size_t off = 0; size_t len = 0; };
+static std::unordered_map<std::string, TensorInfo> g_tensors;
+static const uint8_t* g_mm = nullptr;
+static size_t g_mm_size = 0;
+
+static bool st_load(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) { ev("{\"ev\":\"error\",\"msg\":\"cannot open model file\"}"); return false; }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return false; }
+    g_mm_size = (size_t)st.st_size;
+    void* p = mmap(nullptr, g_mm_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) { ev("{\"ev\":\"error\",\"msg\":\"mmap model failed\"}"); return false; }
+    g_mm = (const uint8_t*)p;
+    uint64_t hlen = 0;
+    memcpy(&hlen, g_mm, 8);
+    if (hlen == 0 || 8 + hlen > g_mm_size) { ev("{\"ev\":\"error\",\"msg\":\"bad safetensors header\"}"); return false; }
+    const char* h = (const char*)(g_mm + 8);
+    size_t n = (size_t)hlen;
+    size_t i = 0;
+    // skip leading whitespace / '{'
+    while (i < n && h[i] != '{') ++i;
+    ++i;
+    while (i < n) {
+        while (i < n && (h[i] == ' ' || h[i] == ',' || h[i] == '\n' || h[i] == '\r' || h[i] == '\t')) ++i;
+        if (i >= n || h[i] == '}') break;
+        if (h[i] != '"') break;
+        size_t ks = ++i;
+        while (i < n && h[i] != '"') ++i;
+        std::string key(h + ks, i - ks);
+        ++i;
+        while (i < n && h[i] != ':') ++i;
+        ++i;
+        while (i < n && h[i] != '{') ++i;
+        if (i >= n) break;
+        size_t os = i;
+        int depth = 0;
+        while (i < n) {
+            if (h[i] == '{') ++depth;
+            else if (h[i] == '}') { --depth; if (depth == 0) { ++i; break; } }
+            ++i;
+        }
+        // look for "data_offsets" inside [os, i) (bounded search; mmap is not NUL-terminated)
+        const char* seg = h + os;
+        size_t slen = i - os;
+        const char* pat = "\"data_offsets\"";
+        const size_t plen = strlen(pat);
+        const char* f = nullptr;
+        for (size_t q = 0; q + plen <= slen; ++q) {
+            if (seg[q] == '"' && memcmp(seg + q, pat, plen) == 0) { f = seg + q; break; }
+        }
+        if (f) {
+            const char* q = f + strlen(pat);
+            while (q < h + i && *q != '[') ++q;
+            if (q < h + i) {
+                ++q;
+                char* endp = nullptr;
+                unsigned long long a = strtoull(q, &endp, 10);
+                while (endp && *endp != ',') ++endp;
+                if (endp) ++endp;
+                unsigned long long b = strtoull(endp, &endp, 10);
+                g_tensors[key] = TensorInfo{(size_t)a, (size_t)b};
+            }
+        }
+    }
+    return !g_tensors.empty();
+}
+static const uint8_t* st_ptr(const std::string& name, size_t expect) {
+    auto it = g_tensors.find(name);
+    if (it == g_tensors.end()) return nullptr;
+    size_t need = it->second.len - it->second.off;
+    if (need < expect) return nullptr;
+    size_t base = 8 + (size_t)strtoull("0", nullptr, 10);
+    // header length
+    uint64_t hlen = 0;
+    memcpy(&hlen, g_mm, 8);
+    base = 8 + (size_t)hlen;
+    if (base + it->second.off + expect > g_mm_size) return nullptr;
+    return g_mm + base + it->second.off;
+}
+static float st_bf16_scalar(const std::string& name) {
+    const uint8_t* p = st_ptr(name, 2);
+    return p ? bf16_to_f32(p) : 1.0f;
+}
+static bool st_read_bf16_vec(const std::string& name, float* dst, int count) {
+    const uint8_t* p = st_ptr(name, (size_t)count * 2);
+    if (!p) return false;
+    for (int i = 0; i < count; ++i) dst[i] = bf16_to_f32(p + i * 2);
+    return true;
+}
+
+static void unpack_ternary(const uint8_t* packed, int N, int K, int8_t* out) {
+    // HF pack: packed [N/4, K] uint8; value(n,k) = ((packed[(n%(N/4))*K + k] >> (2*(n/(N/4)))) & 3) - 1
+    const int n4 = N / 4;
+    const size_t seg = (size_t)n4 * K;
+    for (int s = 0; s < 4; ++s) {
+        int8_t* dst = out + (size_t)s * seg;
+        int shift = 2 * s;
+        for (size_t i = 0; i < seg; ++i) {
+            dst[i] = (int8_t)(((packed[i] >> shift) & 3) - 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NPU network wrapper
+// ---------------------------------------------------------------------------
+struct NpuNet {
+    void* model = nullptr;
+    void* comp = nullptr;
+    void* exec = nullptr;
+    int M = 0, K = 0, N = 0;
+    std::vector<uint16_t> in;   // [M*K]
+    std::vector<uint16_t> out;  // [M*N]
+    std::string label;
+    bool valid() const { return exec != nullptr; }
+};
+
+static bool file_exists(const std::string& p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0 && st.st_size > 0;
+}
+static bool read_file(const std::string& p, std::vector<uint8_t>& buf) {
+    FILE* f = fopen(p.c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return false; }
+    buf.resize((size_t)sz);
+    size_t rd = fread(buf.data(), 1, (size_t)sz, f);
+    fclose(f);
+    return rd == (size_t)sz;
+}
+static bool write_file_atomic(const std::string& p, const void* data, size_t len) {
+    std::string tmp = p + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    size_t wr = fwrite(data, 1, len, f);
+    fclose(f);
+    if (wr != len) { unlink(tmp.c_str()); return false; }
+    if (rename(tmp.c_str(), p.c_str()) != 0) { unlink(tmp.c_str()); return false; }
+    return true;
+}
+
+// Build/restore one FC net: fp16 [M,K] x int8 per-channel [N,K] -> fp16 [M,N]
+// (w is row-major [N][K], scales[N], no bias). Keeps model+comp+exec alive.
+static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const float* scales,
+                        const std::string& cacheFile, bool allowCache, const char* label) {
+    net.M = M; net.K = K; net.N = N; net.label = label;
+    net.in.assign((size_t)M * K, 0);
+    net.out.assign((size_t)M * N, 0);
+
+    // 1. try restore from compiled network file
+    if (allowCache && !cacheFile.empty() && file_exists(cacheFile)) {
+        std::vector<uint8_t> buf;
+        if (read_file(cacheFile, buf)) {
+            void* model = nullptr; void* comp = nullptr;
+            int rc = g_api.modelRestore(&model, &comp, buf.data(), buf.size());
+            if (rc == 0 && comp) {
+                void* exec = nullptr;
+                int re = g_api.execCreate(comp, &exec);
+                if (re == 0 && exec) {
+                    net.model = model; net.comp = comp; net.exec = exec;
+                    buf.clear(); buf.shrink_to_fit();
+                    return true;
+                }
+                if (comp) g_api.compFree(comp);
+                if (model) g_api.modelFree(model);
+            } else {
+                if (comp) g_api.compFree(comp);
+                if (model) g_api.modelFree(model);
+            }
+        }
+        // corrupt/stale cache: remove and fall through to compile
+        unlink(cacheFile.c_str());
+    }
+
+    // 2. compile
+    void* model = nullptr;
+    int rc = g_api.modelCreate(&model);
+    if (rc != 0 || !model) return false;
+    uint32_t dIn[2] = {(uint32_t)M, (uint32_t)K}, dW[2] = {(uint32_t)N, (uint32_t)K};
+    uint32_t dB[1] = {(uint32_t)N}, dOut[2] = {(uint32_t)M, (uint32_t)N};
+    OperandType tIn{N_TENSOR_FLOAT16, 2, dIn, 0.f, 0};
+    OperandType tW{N_TENSOR_QUANT8_SYMM_PER_CHANNEL, 2, dW, 0.f, 0};
+    OperandType tB{N_TENSOR_FLOAT16, 1, dB, 0.f, 0};
+    OperandType tAct{N_INT32, 0, nullptr, 0.f, 0};
+    OperandType tOut{N_TENSOR_FLOAT16, 2, dOut, 0.f, 0};
+    rc |= g_api.modelAddOperand(model, &tIn);
+    rc |= g_api.modelAddOperand(model, &tW);
+    rc |= g_api.modelAddOperand(model, &tB);
+    rc |= g_api.modelAddOperand(model, &tAct);
+    rc |= g_api.modelAddOperand(model, &tOut);
+    rc |= g_api.modelSetOperandValue(model, 1, w, (size_t)N * K);
+    {
+        std::vector<uint16_t> zeroBias(N, 0);
+        rc |= g_api.modelSetOperandValue(model, 2, zeroBias.data(), zeroBias.size() * 2);
+    }
+    int32_t relu = 0;
+    rc |= g_api.modelSetOperandValue(model, 3, &relu, sizeof(relu));
+    SymmPerChannelQuantParams pc{0, (uint32_t)N, scales};
+    rc |= g_api.modelSetSymmPerChannel(model, 1, &pc);
+    uint32_t ins[4] = {0, 1, 2, 3}, outs[1] = {4};
+    rc |= g_api.modelAddOperation(model, N_FULLY_CONNECTED, 4, ins, 1, outs);
+    uint32_t mi[1] = {0}, mo[1] = {4};
+    rc |= g_api.modelIdentifyIO(model, 1, mi, 1, mo);
+    rc |= g_api.modelFinish(model);
+    if (rc != 0) {
+        ev("{\"ev\":\"error\",\"msg\":\"model build failed %s rc=%d\"}", label, rc);
+        g_api.modelFree(model);
+        return false;
+    }
+    void* comp = nullptr;
+    const void* devs[1] = {g_dev};
+    rc = g_api.compCreateForDevices(model, devs, 1, &comp);
+    if (rc == 0) rc = g_api.compFinish(comp);
+    if (rc != 0) {
+        ev("{\"ev\":\"error\",\"msg\":\"NPU compile failed %s rc=%d (M=%d K=%d N=%d)\"}", label, rc, M, K, N);
+        if (comp) g_api.compFree(comp);
+        g_api.modelFree(model);
+        return false;
+    }
+    void* exec = nullptr;
+    rc = g_api.execCreate(comp, &exec);
+    if (rc != 0 || !exec) {
+        ev("{\"ev\":\"error\",\"msg\":\"exec create failed %s rc=%d\"}", label, rc);
+        g_api.compFree(comp);
+        g_api.modelFree(model);
+        return false;
+    }
+    net.model = model; net.comp = comp; net.exec = exec;
+
+    // 3. store compiled network for next launch
+    if (allowCache && !cacheFile.empty()) {
+        size_t nsz = 0;
+        if (g_api.compGetNetworkSize(comp, &nsz) == 0 && nsz > 0) {
+            std::vector<uint8_t> buf(nsz);
+            if (g_api.compStoreNetwork(comp, buf.data(), nsz) == 0) {
+                write_file_atomic(cacheFile, buf.data(), nsz);
+            }
+        }
+    }
+    return true;
+}
+
+static void net_release(NpuNet& n) {
+    if (n.exec) g_api.execFree(n.exec);
+    if (n.comp) g_api.compFree(n.comp);
+    if (n.model) g_api.modelFree(n.model);
+    n.exec = n.comp = n.model = nullptr;
+}
+
+static inline bool net_run(NpuNet& n) {
+    int rc = g_api.execSetInput(n.exec, 0, nullptr, n.in.data(), n.in.size() * 2);
+    if (rc == 0) rc = g_api.execSetOutput(n.exec, 0, nullptr, n.out.data(), n.out.size() * 2);
+    if (rc == 0) rc = g_api.execCompute(n.exec);
+    return rc == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Global engine state
+// ---------------------------------------------------------------------------
+struct LayerNorms {
+    std::vector<float> in_norm, post_norm, attn_sub, ffn_sub;
+};
+static LayerNorms g_norms[N_LAYERS_MAX];
+static std::vector<float> g_final_norm;
+
+static std::vector<int8_t> g_embed_q;   // [VOCAB][HIDDEN]
+static std::vector<float> g_embed_scale; // [VOCAB]
+
+struct LayerIdx { int qkv = 0, o = 1, gateup = 2, down = 3; };
+static NpuNet g_nets[N_LAYERS_MAX][4];
+static NpuNet g_lmhead;
+static int g_layers = N_LAYERS_MAX;
+static int g_batch = 16;
+static int g_ctx = 2048;
+static int g_loaded = 0;
+
+static std::vector<uint16_t> g_kcache, g_vcache; // [layers][ctx][KVDIM]
+static int g_pos = 0;
+
+// verify (CPU reference) weights
+static bool g_verify = false;
+struct CpuLayerW {
+    std::vector<int8_t> w[4];
+    std::vector<float> sc[4];
+    int K[4], N[4];
+};
+static CpuLayerW g_cpuw[N_LAYERS_MAX];
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+static std::string g_model_path, g_cache_dir;
+static bool g_cache_enabled = true;
+
+static bool load_norms() {
+    char nm[128];
+    for (int l = 0; l < g_layers; ++l) {
+        LayerNorms& ln = g_norms[l];
+        ln.in_norm.resize(HIDDEN); ln.post_norm.resize(HIDDEN);
+        ln.attn_sub.resize(HIDDEN); ln.ffn_sub.resize(INTER);
+        snprintf(nm, sizeof(nm), "model.layers.%d.input_layernorm.weight", l);
+        if (!st_read_bf16_vec(nm, ln.in_norm.data(), HIDDEN)) return false;
+        snprintf(nm, sizeof(nm), "model.layers.%d.post_attention_layernorm.weight", l);
+        if (!st_read_bf16_vec(nm, ln.post_norm.data(), HIDDEN)) return false;
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.attn_sub_norm.weight", l);
+        if (!st_read_bf16_vec(nm, ln.attn_sub.data(), HIDDEN)) return false;
+        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.ffn_sub_norm.weight", l);
+        if (!st_read_bf16_vec(nm, ln.ffn_sub.data(), INTER)) return false;
+    }
+    g_final_norm.resize(HIDDEN);
+    if (!st_read_bf16_vec("model.norm.weight", g_final_norm.data(), HIDDEN)) return false;
+    return true;
+}
+
+static bool load_embedding() {
+    const size_t bytes = (size_t)VOCAB * HIDDEN * 2;
+    const uint8_t* p = st_ptr("model.embed_tokens.weight", bytes);
+    if (!p) { ev("{\"ev\":\"error\",\"msg\":\"embed_tokens.weight missing\"}"); return false; }
+    g_embed_q.resize((size_t)VOCAB * HIDDEN);
+    g_embed_scale.resize(VOCAB);
+    for (int n = 0; n < VOCAB; ++n) {
+        const uint8_t* row = p + (size_t)n * HIDDEN * 2;
+        float maxabs = 0.f;
+        static std::vector<float> tmp(HIDDEN);
+        for (int j = 0; j < HIDDEN; ++j) {
+            float v = bf16_to_f32(row + j * 2);
+            tmp[j] = v;
+            float a = fabsf(v);
+            if (a > maxabs) maxabs = a;
+        }
+        float sc = maxabs > 0.f ? maxabs / 127.0f : 1.0f;
+        g_embed_scale[n] = sc;
+        float inv = 1.0f / sc;
+        int8_t* dst = g_embed_q.data() + (size_t)n * HIDDEN;
+        for (int j = 0; j < HIDDEN; ++j) {
+            int q = (int)lroundf(tmp[j] * inv);
+            if (q > 127) q = 127; else if (q < -127) q = -127;
+            dst[j] = (int8_t)q;
+        }
+    }
+    return true;
+}
+
+// Build one layer net given packed ternary tensors; returns false on error.
+static bool build_layer_net(int l, int which, int M, const char* netName, int K, int N,
+                            const std::vector<std::string>& packedNames, const std::vector<int>& outOffsets,
+                            const std::vector<int>& outNs, const std::vector<std::string>& scaleNames,
+                            int* restoredCount, int* compiledCount) {
+    std::vector<int8_t> w((size_t)N * K);
+    std::vector<float> sc(N, 1.0f);
+    int idx = 0;
+    for (size_t t = 0; t < packedNames.size(); ++t) {
+        int tn = outNs[t];
+        const uint8_t* packed = st_ptr(packedNames[t], (size_t)(tn / 4) * K);
+        if (!packed) {
+            ev("{\"ev\":\"error\",\"msg\":\"missing tensor %s\"}", packedNames[t].c_str());
+            return false;
+        }
+        float s = 1.0f;
+        if (t < scaleNames.size() && !scaleNames[t].empty()) s = st_bf16_scalar(scaleNames[t]);
+        unpack_ternary(packed, tn, K, w.data() + (size_t)outOffsets[t] * K);
+        for (int n = 0; n < tn; ++n) sc[outOffsets[t] + n] = s;
+        idx += tn;
+    }
+    if (g_verify && which >= 0 && l >= 0) {
+        CpuLayerW& cw = g_cpuw[l];
+        cw.w[which] = w; cw.sc[which] = sc; cw.K[which] = K; cw.N[which] = N;
+    }
+    char cachePath[512] = "";
+    if (g_cache_enabled && !g_cache_dir.empty())
+        snprintf(cachePath, sizeof(cachePath), "%s/l%02d_%s_b%d.net", g_cache_dir.c_str(), l, netName, M);
+    bool existed = cachePath[0] && file_exists(cachePath);
+    char label[64];
+    snprintf(label, sizeof(label), "l%02d_%s", l, netName);
+    double t0 = now_ms();
+    bool ok = net_prepare(g_nets[l][which], M, K, N, w.data(), sc.data(), cachePath, g_cache_enabled && M != 0, label);
+    double dt = now_ms() - t0;
+    if (!ok) return false;
+    if (existed) ++*restoredCount; else ++*compiledCount;
+    ev("{\"ev\":\"load\",\"layer\":%d,\"layers\":%d,\"net\":\"%s\",\"src\":\"%s\",\"ms\":%.1f,\"rss\":%ld}",
+       l + 1, g_layers, netName, existed ? "cache" : "compile", dt, read_rss_kb());
+    return true;
+}
+
+static bool load_layer(int l, int* restoredCount, int* compiledCount) {
+    char b[160];
+    const int K[HIDDEN ? 4 : 4] = {HIDDEN, HIDDEN, HIDDEN, INTER};
+    const int N[4] = {QKVN, HIDDEN, FFNN, HIDDEN};
+    const char* names[4] = {"qkv", "o", "gateup", "down"};
+
+    // qkv
+    {
+        std::vector<std::string> pn, sn;
+        std::vector<int> off, ons;
+        snprintf(b, sizeof(b), "model.layers.%d.self_attn.q_proj.weight", l); pn.push_back(b);
+        snprintf(b, sizeof(b), "model.layers.%d.self_attn.q_proj.weight_scale", l); sn.push_back(b);
+        off.push_back(0); ons.push_back(HIDDEN);
+        snprintf(b, sizeof(b), "model.layers.%d.self_attn.k_proj.weight", l); pn.push_back(b);
+        snprintf(b, sizeof(b), "model.layers.%d.self_attn.k_proj.weight_scale", l); sn.push_back(b);
+        off.push_back(HIDDEN); ons.push_back(KVDIM);
+        snprintf(b, sizeof(b), "model.layers.%d.self_attn.v_proj.weight", l); pn.push_back(b);
+        snprintf(b, sizeof(b), "model.layers.%d.self_attn.v_proj.weight_scale", l); sn.push_back(b);
+        off.push_back(HIDDEN + KVDIM); ons.push_back(KVDIM);
+        if (!build_layer_net(l, 0, g_batch, names[0], K[0], N[0], pn, off, ons, sn, restoredCount, compiledCount)) return false;
+    }
+    // o
+    {
+        std::vector<std::string> pn, sn;
+        std::vector<int> off{0}, ons{HIDDEN};
+        snprintf(b, sizeof(b), "model.layers.%d.self_attn.o_proj.weight", l); pn.push_back(b);
+        snprintf(b, sizeof(b), "model.layers.%d.self_attn.o_proj.weight_scale", l); sn.push_back(b);
+        if (!build_layer_net(l, 1, g_batch, names[1], K[1], N[1], pn, off, ons, sn, restoredCount, compiledCount)) return false;
+    }
+    // gateup
+    {
+        std::vector<std::string> pn, sn;
+        std::vector<int> off{0, INTER}, ons{INTER, INTER};
+        snprintf(b, sizeof(b), "model.layers.%d.mlp.gate_proj.weight", l); pn.push_back(b);
+        snprintf(b, sizeof(b), "model.layers.%d.mlp.gate_proj.weight_scale", l); sn.push_back(b);
+        snprintf(b, sizeof(b), "model.layers.%d.mlp.up_proj.weight", l); pn.push_back(b);
+        snprintf(b, sizeof(b), "model.layers.%d.mlp.up_proj.weight_scale", l); sn.push_back(b);
+        if (!build_layer_net(l, 2, g_batch, names[2], K[2], N[2], pn, off, ons, sn, restoredCount, compiledCount)) return false;
+    }
+    // down
+    {
+        std::vector<std::string> pn, sn;
+        std::vector<int> off{0}, ons{HIDDEN};
+        snprintf(b, sizeof(b), "model.layers.%d.mlp.down_proj.weight", l); pn.push_back(b);
+        snprintf(b, sizeof(b), "model.layers.%d.mlp.down_proj.weight_scale", l); sn.push_back(b);
+        if (!build_layer_net(l, 3, g_batch, names[3], K[3], N[3], pn, off, ons, sn, restoredCount, compiledCount)) return false;
+    }
+    return true;
+}
+
+static bool load_lmhead(int* restoredCount, int* compiledCount) {
+    std::vector<float> sc = g_embed_scale;
+    // g_embed_q is the weight table itself; net_prepare copies it into the model, keep g_embed_q for embedding lookup
+    char cachePath[512] = "";
+    if (g_cache_enabled && !g_cache_dir.empty())
+        snprintf(cachePath, sizeof(cachePath), "%s/lmhead_b1.net", g_cache_dir.c_str());
+    bool existed = cachePath[0] && file_exists(cachePath);
+    double t0 = now_ms();
+    bool ok = net_prepare(g_lmhead, 1, HIDDEN, VOCAB, g_embed_q.data(), sc.data(), cachePath, g_cache_enabled, "lmhead");
+    double dt = now_ms() - t0;
+    if (!ok) return false;
+    if (existed) ++*restoredCount; else ++*compiledCount;
+    ev("{\"ev\":\"load\",\"layer\":%d,\"layers\":%d,\"net\":\"lmhead\",\"src\":\"%s\",\"ms\":%.1f,\"rss\":%ld}",
+       g_layers, g_layers, existed ? "cache" : "compile", dt, read_rss_kb());
+    return true;
+}
+
+static bool engine_load() {
+    double t0 = now_ms();
+    if (!api_load(g_api)) {
+        ev("{\"ev\":\"error\",\"msg\":\"Neuron adapter not loadable\"}");
+        return false;
+    }
+    uint32_t nd = 0;
+    g_api.getDeviceCount(&nd);
+    for (uint32_t i = 0; i < nd && !g_dev; ++i) {
+        void* d = nullptr;
+        const char* nm = "?";
+        if (g_api.getDevice(i, &d) == 0 && g_api.deviceGetName(d, &nm) == 0 && nm && strstr(nm, "mdla")) g_dev = d;
+    }
+    if (!g_dev) { ev("{\"ev\":\"error\",\"msg\":\"mtk-mdla device not found (devices=%u)\"}", nd); return false; }
+    if (!st_load(g_model_path)) return false;
+    if (g_cache_enabled && !g_cache_dir.empty()) mkdir(g_cache_dir.c_str(), 0700);
+    {
+        // tunable fake NN_dtype params from config.json are fixed for 2B4T
+        if (getenv("BITNET_LAYERS")) g_layers = atoi(getenv("BITNET_LAYERS"));
+        if (g_layers < 1 || g_layers > N_LAYERS_MAX) g_layers = N_LAYERS_MAX;
+    }
+    if (!load_norms()) { ev("{\"ev\":\"error\",\"msg\":\"failed to read norm weights\"}"); return false; }
+    if (!load_embedding()) return false;
+    ev("{\"ev\":\"load\",\"layer\":0,\"layers\":%d,\"net\":\"embed\",\"src\":\"quant\",\"ms\":%.1f,\"rss\":%ld}",
+       g_layers, now_ms() - t0, read_rss_kb());
+    int restored = 0, compiled = 0;
+    for (int l = 0; l < g_layers; ++l) {
+        if (!load_layer(l, &restored, &compiled)) return false;
+    }
+    if (!load_lmhead(&restored, &compiled)) return false;
+    size_t kv = (size_t)g_layers * g_ctx * KVDIM;
+    g_kcache.assign(kv, 0);
+    g_vcache.assign(kv, 0);
+    g_pos = 0;
+    g_loaded = 1;
+    ev("{\"ev\":\"loaded\",\"ms\":%.1f,\"restored\":%d,\"compiled\":%d,\"layers\":%d,\"batch\":%d,\"ctx\":%d,\"rss\":%ld}",
+       now_ms() - t0, restored, compiled, g_layers, g_batch, g_ctx, read_rss_kb());
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Math kernels
+// ---------------------------------------------------------------------------
+static void rmsnorm(const float* x, const float* w, float* y, int n) {
+    float ss = 0.f;
+    for (int i = 0; i < n; ++i) ss += x[i] * x[i];
+    float inv = 1.0f / sqrtf(ss / (float)n + RMS_EPS);
+    for (int i = 0; i < n; ++i) y[i] = x[i] * inv * w[i];
+}
+
+static float g_inv_freq[HD / 2];
+static void init_rope() {
+    for (int d = 0; d < HD / 2; ++d) {
+        g_inv_freq[d] = 1.0f / powf(ROPE_THETA, (float)(2 * d) / (float)HD);
+    }
+}
+static void rope_apply(float* x, int pos) {
+    for (int d = 0; d < HD / 2; ++d) {
+        float ang = (float)pos * g_inv_freq[d];
+        float c = cosf(ang), s = sinf(ang);
+        float x1 = x[d], x2 = x[d + HD / 2];
+        x[d] = x1 * c - x2 * s;
+        x[d + HD / 2] = x2 * c + x1 * s;
+    }
+}
+
+// Backend interface for the 4 FCs of a layer
+struct Backend {
+    virtual ~Backend() {}
+    virtual bool fc(int layer, int which, const float* in, int B, float* out) = 0;
+};
+
+struct NpuBackend : Backend {
+    bool fc(int layer, int which, const float* in, int B, float* out) override {
+        NpuNet& n = g_nets[layer][which];
+        if (!n.valid()) return false;
+        const int K = n.K, N = n.N;
+        // inputs
+        for (int b = 0; b < B; ++b) {
+            const float* src = in + (size_t)b * K;
+            uint16_t* dst = n.in.data() + (size_t)b * K;
+            for (int k = 0; k < K; ++k) dst[k] = f2h(src[k]);
+        }
+        // zero pad rows
+        if (B < n.M) {
+            size_t zs = (size_t)B * K;
+            memset(n.in.data() + zs, 0, (n.in.size() - zs) * 2);
+        }
+        if (!net_run(n)) return false;
+        for (int b = 0; b < B; ++b) {
+            const uint16_t* src = n.out.data() + (size_t)b * N;
+            float* dst = out + (size_t)b * N;
+            for (int j = 0; j < N; ++j) dst[j] = h2f(src[j]);
+        }
+        return true;
+    }
+};
+
+struct CpuBackend : Backend {
+    bool fc(int layer, int which, const float* in, int B, float* out) override {
+        const CpuLayerW& cw = g_cpuw[layer];
+        const int K = cw.K[which], N = cw.N[which];
+        const int8_t* w = cw.w[which].data();
+        const float* sc = cw.sc[which].data();
+        for (int b = 0; b < B; ++b) {
+            const float* x = in + (size_t)b * K;
+            float* y = out + (size_t)b * N;
+            for (int n = 0; n < N; ++n) {
+                const int8_t* wr = w + (size_t)n * K;
+                float acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+                int k = 0;
+                for (; k + 3 < K; k += 4) {
+                    acc0 += x[k] * (float)wr[k];
+                    acc1 += x[k + 1] * (float)wr[k + 1];
+                    acc2 += x[k + 2] * (float)wr[k + 2];
+                    acc3 += x[k + 3] * (float)wr[k + 3];
+                }
+                float acc = (acc0 + acc1) + (acc2 + acc3);
+                for (; k < K; ++k) acc += x[k] * (float)wr[k];
+                y[n] = acc * sc[n];
+            }
+        }
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Forward pass
+// ---------------------------------------------------------------------------
+struct Work {
+    int B;
+    std::vector<float> x, h, qkv, attn, gu, act, o2, scores;
+    std::vector<float> logits;
+};
+static Work g_work;
+
+static void work_init(int B) {
+    g_work.B = B;
+    g_work.x.resize((size_t)B * HIDDEN);
+    g_work.h.resize((size_t)B * HIDDEN);
+    g_work.qkv.resize((size_t)B * QKVN);
+    g_work.attn.resize((size_t)B * HIDDEN);
+    g_work.gu.resize((size_t)B * FFNN);
+    g_work.act.resize((size_t)B * INTER);
+    g_work.o2.resize((size_t)B * HIDDEN);
+    g_work.scores.resize(g_ctx + 8);
+    g_work.logits.resize(VOCAB);
+}
+
+static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
+    Work& w = g_work;
+    const int B = w.B;
+    LayerNorms& ln = g_norms[l];
+    float* x = w.x.data();
+    float* h = w.h.data();
+
+    // input norm
+    for (int b = 0; b < B; ++b) rmsnorm(x + (size_t)b * HIDDEN, ln.in_norm.data(), h + (size_t)b * HIDDEN, HIDDEN);
+    // qkv
+    if (!bk.fc(l, 0, h, B, w.qkv.data())) return false;
+    // rope + kv store (only valid rows)
+    uint16_t* kc = g_kcache.data() + (size_t)l * g_ctx * KVDIM;
+    uint16_t* vc = g_vcache.data() + (size_t)l * g_ctx * KVDIM;
+    for (int b = 0; b < validB; ++b) {
+        int pos = pos0 + b;
+        float* row = w.qkv.data() + (size_t)b * QKVN;
+        for (int hd = 0; hd < NHEADS; ++hd) rope_apply(row + hd * HD, pos);
+        float* k = row + HIDDEN;
+        for (int kv = 0; kv < NKV; ++kv) rope_apply(k + kv * HD, pos);
+        float* v = row + HIDDEN + KVDIM;
+        uint16_t* kdst = kc + (size_t)pos * KVDIM;
+        uint16_t* vdst = vc + (size_t)pos * KVDIM;
+        for (int i = 0; i < KVDIM; ++i) kdst[i] = f2h(k[i]);
+        for (int i = 0; i < KVDIM; ++i) vdst[i] = f2h(v[i]);
+    }
+    // attention
+    for (int b = 0; b < validB; ++b) {
+        int pos = pos0 + b;
+        int len = pos + 1;
+        const float* row = w.qkv.data() + (size_t)b * QKVN;
+        float* aout = w.attn.data() + (size_t)b * HIDDEN;
+        for (int hd = 0; hd < NHEADS; ++hd) {
+            int kvh = hd / GQA_REP;
+            const float* q = row + hd * HD;
+            const int kvo = kvh * HD;
+            float maxs = -1e30f;
+            for (int t = 0; t < len; ++t) {
+                const uint16_t* kt = kc + (size_t)t * KVDIM + kvo;
+                float dot = 0.f;
+                for (int d = 0; d < HD; ++d) dot += q[d] * h2f(kt[d]);
+                dot *= ATTN_SCALE;
+                w.scores[t] = dot;
+                if (dot > maxs) maxs = dot;
+            }
+            float sum = 0.f;
+            for (int t = 0; t < len; ++t) {
+                float e = expf(w.scores[t] - maxs);
+                w.scores[t] = e;
+                sum += e;
+            }
+            float inv = 1.0f / sum;
+            float* o = aout + hd * HD;
+            for (int d = 0; d < HD; ++d) o[d] = 0.f;
+            for (int t = 0; t < len; ++t) {
+                float wt = w.scores[t] * inv;
+                const uint16_t* vt = vc + (size_t)t * KVDIM + kvo;
+                for (int d = 0; d < HD; ++d) o[d] += wt * h2f(vt[d]);
+            }
+        }
+    }
+    // attn sub norm (valid rows; padded rows harmless: norm them too but they are not used)
+    for (int b = 0; b < validB; ++b) {
+        float* a = w.attn.data() + (size_t)b * HIDDEN;
+        rmsnorm(a, ln.attn_sub.data(), a, HIDDEN);
+    }
+    if (!bk.fc(l, 1, w.attn.data(), B, w.o2.data())) return false;
+    for (int b = 0; b < validB; ++b) {
+        float* xr = x + (size_t)b * HIDDEN;
+        const float* dr = w.o2.data() + (size_t)b * HIDDEN;
+        for (int i = 0; i < HIDDEN; ++i) xr[i] += dr[i];
+    }
+    // mlp
+    for (int b = 0; b < validB; ++b) rmsnorm(x + (size_t)b * HIDDEN, ln.post_norm.data(), h + (size_t)b * HIDDEN, HIDDEN);
+    if (!bk.fc(l, 2, h, B, w.gu.data())) return false;
+    for (int b = 0; b < validB; ++b) {
+        const float* gate = w.gu.data() + (size_t)b * FFNN;
+        const float* up = gate + INTER;
+        float* act = w.act.data() + (size_t)b * INTER;
+        for (int j = 0; j < INTER; ++j) {
+            float g = gate[j];
+            float r = g > 0.f ? g : 0.f;
+            act[j] = r * r * up[j];
+        }
+        rmsnorm(act, ln.ffn_sub.data(), act, INTER);
+    }
+    if (!bk.fc(l, 3, w.act.data(), B, w.o2.data())) return false;
+    for (int b = 0; b < validB; ++b) {
+        float* xr = x + (size_t)b * HIDDEN;
+        const float* dr = w.o2.data() + (size_t)b * HIDDEN;
+        for (int i = 0; i < HIDDEN; ++i) xr[i] += dr[i];
+    }
+    return true;
+}
+
+// Returns logits for row (validB-1)
+static bool forward_chunk(int ntok, const int* tokenIds, int pos0, float* logitsOut) {
+    Work& w = g_work;
+    if (ntok < 1 || ntok > g_batch) return false;
+    // embeddings
+    for (int b = 0; b < ntok; ++b) {
+        int id = tokenIds[b];
+        if (id < 0 || id >= VOCAB) id = 0;
+        const int8_t* er = g_embed_q.data() + (size_t)id * HIDDEN;
+        float sc = g_embed_scale[id];
+        float* dst = w.x.data() + (size_t)b * HIDDEN;
+        for (int j = 0; j < HIDDEN; ++j) dst[j] = (float)er[j] * sc;
+    }
+    for (int b = ntok; b < w.B; ++b) {
+        // zero padded rows
+        memset(w.x.data() + (size_t)b * HIDDEN, 0, HIDDEN * sizeof(float));
+    }
+    NpuBackend bk;
+    for (int l = 0; l < g_layers; ++l) {
+        if (!layer_forward(l, ntok, pos0, bk)) return false;
+    }
+    // final norm on the last token row
+    int last = ntok - 1;
+    {
+        float tmp[HIDDEN];
+        rmsnorm(w.x.data() + (size_t)last * HIDDEN, g_final_norm.data(), tmp, HIDDEN);
+        for (int j = 0; j < HIDDEN; ++j) g_lmhead.in[j] = f2h(tmp[j]);
+    }
+    if (!net_run(g_lmhead)) return false;
+    for (int v = 0; v < VOCAB; ++v) logitsOut[v] = h2f(g_lmhead.out[v]);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Sampling
+// ---------------------------------------------------------------------------
+static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;
+static uint32_t rng_next() {
+    g_rng ^= g_rng >> 12;
+    g_rng ^= g_rng << 25;
+    g_rng ^= g_rng >> 27;
+    return (uint32_t)((g_rng * 2685821657736338717ULL) >> 32);
+}
+static float rng_f() { return (float)(rng_next() >> 8) * (1.0f / 16777216.0f); }
+
+// history for repetition penalty: token ids in KV order
+static std::vector<int> g_tok_hist;
+
+struct SampleParams {
+    float temp = 0.7f, top_p = 0.95f, rep = 1.15f;
+    int top_k = 50;
+    std::vector<int> stopIds;
+};
+
+struct Cand { float p; int id; };
+static int sample_token(const float* logits, const SampleParams& sp) {
+    static std::vector<Cand> cands;
+    cands.clear();
+    float temp = sp.temp;
+    // quick greedy path
+    // repetition penalty over last 96 tokens
+    int histFrom = (int)g_tok_hist.size() - 96;
+    if (histFrom < 0) histFrom = 0;
+    // copy & apply penalty
+    static std::vector<float> lg;
+    lg.resize(VOCAB);
+    memcpy(lg.data(), logits, sizeof(float) * VOCAB);
+    if (sp.rep > 1.001f) {
+        for (int i = histFrom; i < (int)g_tok_hist.size(); ++i) {
+            int t = g_tok_hist[i];
+            if (t < 0 || t >= VOCAB) continue;
+            bool seen = false;
+            for (int m = i - 1; m >= histFrom; --m) if (g_tok_hist[m] == t) { seen = true; break; }
+            if (seen) continue;
+            float v = lg[t];
+            lg[t] = v > 0.f ? v / sp.rep : v * sp.rep;
+        }
+    }
+    int best = 0;
+    if (temp <= 0.001f) {
+        float bv = lg[0];
+        for (int i = 1; i < VOCAB; ++i) if (lg[i] > bv) { bv = lg[i]; best = i; }
+        return best;
+    }
+    // top-k selection
+    int k = sp.top_k;
+    if (k <= 0 || k > VOCAB) k = VOCAB;
+    // find k largest via partial sort of indices (use nth_element on cands after filling all V is expensive but fine: V=128k)
+    cands.resize(VOCAB);
+    for (int i = 0; i < VOCAB; ++i) { cands[i].id = i; cands[i].p = lg[i]; }
+    if (k < VOCAB) {
+        std::nth_element(cands.begin(), cands.begin() + k, cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
+        cands.resize(k);
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
+    // softmax with temperature
+    float maxv = cands[0].p;
+    float sum = 0.f;
+    for (auto& c : cands) { c.p = expf((c.p - maxv) / temp); sum += c.p; }
+    // top-p
+    float acc = 0.f;
+    int cut = (int)cands.size();
+    for (int i = 0; i < (int)cands.size(); ++i) {
+        acc += cands[i].p / sum;
+        if (acc >= sp.top_p) { cut = i + 1; break; }
+    }
+    float norm = 0.f;
+    for (int i = 0; i < cut; ++i) norm += cands[i].p;
+    float r = rng_f() * norm;
+    float accum = 0.f;
+    for (int i = 0; i < cut; ++i) {
+        accum += cands[i].p;
+        if (r <= accum) return cands[i].id;
+    }
+    return cands[cut - 1].id;
+}
+
+// ---------------------------------------------------------------------------
+// JSON command parsing helpers
+// ---------------------------------------------------------------------------
+static const char* jfind(const std::string& s, const char* key) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = s.find(pat);
+    if (p == std::string::npos) return nullptr;
+    p += pat.size();
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
+    if (p >= s.size() || s[p] != ':') return nullptr;
+    ++p;
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
+    return s.c_str() + p;
+}
+static double jnum(const std::string& s, const char* key, double def) {
+    const char* p = jfind(s, key);
+    if (!p) return def;
+    return strtod(p, nullptr);
+}
+static bool jbool(const std::string& s, const char* key, bool def) {
+    const char* p = jfind(s, key);
+    if (!p) return def;
+    return strncmp(p, "true", 4) == 0;
+}
+static void jint_array(const std::string& s, const char* key, std::vector<int>& out) {
+    out.clear();
+    const char* p = jfind(s, key);
+    if (!p || *p != '[') return;
+    ++p;
+    while (*p && *p != ']') {
+        while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\t') ++p;
+        if (*p == ']') break;
+        char* e = nullptr;
+        long v = strtol(p, &e, 10);
+        if (e == p) break;
+        out.push_back((int)v);
+        p = e;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generation
+// ---------------------------------------------------------------------------
+static std::atomic<bool> g_stopReq{false};
+static std::atomic<bool> g_quit{false};
+
+static bool run_gen(const std::string& line) {
+    std::vector<int> tokens;
+    jint_array(line, "tokens", tokens);
+    int maxNew = (int)jnum(line, "max_new", 256);
+    bool reset = jbool(line, "reset", true);
+    SampleParams sp;
+    sp.temp = (float)jnum(line, "temp", 0.7);
+    sp.top_p = (float)jnum(line, "top_p", 0.95);
+    sp.top_k = (int)jnum(line, "top_k", 50);
+    sp.rep = (float)jnum(line, "rep", 1.15);
+    uint64_t seed = (uint64_t)jnum(line, "seed", 1234);
+    jint_array(line, "stop", sp.stopIds);
+    if (seed == 0) seed = (uint64_t)time(nullptr) * 2654435761ULL + 1;
+    g_rng = seed ? seed : 1;
+    g_stopReq.store(false);
+
+    double t0 = now_ms();
+    if (reset) {
+        g_pos = 0;
+        g_tok_hist.clear();
+    }
+    if (tokens.empty() && g_pos == 0) {
+        ev("{\"ev\":\"error\",\"msg\":\"empty prompt\"}");
+        return true;
+    }
+    if (g_pos + (int)tokens.size() > g_ctx) {
+        ev("{\"ev\":\"error\",\"msg\":\"context overflow\",\"pos\":%d,\"prompt\":%zu,\"max_new\":%d,\"ctx\":%d}",
+           g_pos, tokens.size(), maxNew, g_ctx);
+        return true;
+    }
+    // prefill prompt tokens in batch chunks
+    double tp = now_ms();
+    size_t off = 0;
+    float* logits = g_work.logits.data();
+    bool haveLogits = false;
+    while (off < tokens.size()) {
+        int n = (int)std::min<size_t>((size_t)g_batch, tokens.size() - off);
+        if (!forward_chunk(n, tokens.data() + off, g_pos, logits)) {
+            ev("{\"ev\":\"error\",\"msg\":\"NPU compute failed during prefill\"}");
+            return false;
+        }
+        for (int i = 0; i < n; ++i) g_tok_hist.push_back(tokens[off + i]);
+        g_pos += n;
+        off += n;
+        haveLogits = true;
+    }
+    ev("{\"ev\":\"prefill\",\"ms\":%.1f,\"tokens\":%zu,\"pos\":%d}", now_ms() - tp, tokens.size(), g_pos);
+
+    int generated = 0;
+    double genStart = now_ms();
+    double lastTokStart = genStart;
+    std::string reason = "max";
+    int curLogitsValid = haveLogits ? 1 : 0;
+    while (generated < maxNew) {
+        if (g_stopReq.load()) { reason = "stop"; break; }
+        if (!curLogitsValid) { ev("{\"ev\":\"error\",\"msg\":\"no logits\"}"); return false; }
+        int id = sample_token(logits, sp);
+        bool isStop = false;
+        for (int s : sp.stopIds) if (s == id) isStop = true;
+        double tn = now_ms();
+        if (generated == 0) genStart = tn;
+        ev("{\"ev\":\"tok\",\"id\":%d,\"t\":%.2f,\"dt\":%.2f,\"n\":%d}", id, tn - genStart, tn - lastTokStart, generated + 1);
+        lastTokStart = tn;
+        g_tok_hist.push_back(id);
+        generated++;
+        if (isStop) { reason = "eos"; break; }
+        if (generated >= maxNew) break;
+        if (g_pos + 1 >= g_ctx) { reason = "ctx"; break; }
+        // forward this token to get next logits
+        if (!forward_chunk(1, &id, g_pos, logits)) {
+            ev("{\"ev\":\"error\",\"msg\":\"NPU compute failed during decode\"}");
+            return false;
+        }
+        g_pos += 1;
+        curLogitsValid = 1;
+    }
+    double total = now_ms() - t0;
+    double tokMs = generated > 0 ? (lastTokStart - genStart) : 0.0;
+    (void)tokMs;
+    double decodeMs = generated > 0 ? (now_ms() - genStart) : 0.0;
+    ev("{\"ev\":\"done\",\"reason\":\"%s\",\"tokens\":%d,\"ms\":%.1f,\"decode_ms\":%.1f,\"tok_s\":%.2f,\"pos\":%d}",
+       reason.c_str(), generated, total, decodeMs, decodeMs > 0 ? generated * 1000.0 / decodeMs : 0.0, g_pos);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Verify: compare NPU vs CPU reference after each layer for one token
+// ---------------------------------------------------------------------------
+static void run_verify() {
+    if (!g_verify) return;
+    if (g_layers > 3) { ev("{\"ev\":\"verify\",\"note\":\"layers>3 skipped\"}"); return; }
+    Work& w = g_work;
+    int token = 9906;
+    // NPU run
+    g_pos = 0;
+    std::vector<std::vector<float>> npu_x(g_layers + 1);
+    memset(w.x.data(), 0, w.x.size() * sizeof(float));
+    {
+        const int8_t* er = g_embed_q.data() + (size_t)token * HIDDEN;
+        float sc = g_embed_scale[token];
+        for (int j = 0; j < HIDDEN; ++j) w.x[j] = (float)er[j] * sc;
+        npu_x[0].assign(w.x.begin(), w.x.begin() + HIDDEN);
+        NpuBackend bk;
+        for (int l = 0; l < g_layers; ++l) {
+            if (!layer_forward(l, 1, 0, bk)) { ev("{\"ev\":\"error\",\"msg\":\"verify npu forward failed\"}"); return; }
+            npu_x[l + 1].assign(w.x.begin(), w.x.begin() + HIDDEN);
+            g_pos = 0;
+        }
+    }
+    // CPU run
+    g_pos = 0;
+    std::vector<std::vector<float>> cpu_x(g_layers + 1);
+    memset(w.x.data(), 0, w.x.size() * sizeof(float));
+    {
+        const int8_t* er = g_embed_q.data() + (size_t)token * HIDDEN;
+        float sc = g_embed_scale[token];
+        for (int j = 0; j < HIDDEN; ++j) w.x[j] = (float)er[j] * sc;
+        cpu_x[0].assign(w.x.begin(), w.x.begin() + HIDDEN);
+        CpuBackend bk;
+        for (int l = 0; l < g_layers; ++l) {
+            if (!layer_forward(l, 1, 0, bk)) { ev("{\"ev\":\"error\",\"msg\":\"verify cpu forward failed\"}"); return; }
+            cpu_x[l + 1].assign(w.x.begin(), w.x.begin() + HIDDEN);
+            g_pos = 0;
+        }
+    }
+    for (int l = 0; l <= g_layers; ++l) {
+        double maxa = 0, norma = 0;
+        for (int i = 0; i < HIDDEN; ++i) {
+            double d = fabs((double)npu_x[l][i] - (double)cpu_x[l][i]);
+            if (d > maxa) maxa = d;
+            norma += (double)cpu_x[l][i] * cpu_x[l][i];
+        }
+        ev("{\"ev\":\"verify\",\"after\":\"%s\",\"layer\":%d,\"maxabs\":%.6g,\"cpu_rms\":%.6g}",
+           l == 0 ? "embed" : "layer", l, maxa, sqrt(norma / HIDDEN));
+    }
+    g_pos = 0;
+    g_tok_hist.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Command loop
+// ---------------------------------------------------------------------------
+struct CmdQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::queue<std::string> q;
+};
+static CmdQueue g_cmd;
+
+static void stdin_reader() {
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        if (line.find("\"stop\"") != std::string::npos && line.find("\"cmd\"") == std::string::npos) {
+            g_stopReq.store(true);
+            continue;
+        }
+        if (line.size() > 5 && line.compare(0, 2, "{\"") == 0) {
+            if (line.find("\"cmd\":\"stop\"") != std::string::npos ||
+                line.find("\"cmd\": \"stop\"") != std::string::npos) {
+                g_stopReq.store(true);
+                continue;
+            }
+            if (line.find("\"cmd\":\"quit\"") != std::string::npos) {
+                g_stopReq.store(true);
+                g_quit.store(true);
+                g_cmd.cv.notify_all();
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_cmd.mu);
+            g_cmd.q.push(line);
+        }
+        g_cmd.cv.notify_one();
+    }
+    // EOF: treat as quit after pending work
+    g_stopReq.store(true);
+    g_quit.store(true);
+    g_cmd.cv.notify_all();
+}
+
+int main(int argc, char** argv) {
+    bool compileOnly = false;
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (strcmp(a, "--model") == 0 && i + 1 < argc) g_model_path = argv[++i];
+        else if (strcmp(a, "--cache") == 0 && i + 1 < argc) g_cache_dir = argv[++i];
+        else if (strcmp(a, "--batch") == 0 && i + 1 < argc) g_batch = atoi(argv[++i]);
+        else if (strcmp(a, "--ctx") == 0 && i + 1 < argc) g_ctx = atoi(argv[++i]);
+        else if (strcmp(a, "--layers") == 0 && i + 1 < argc) g_layers = atoi(argv[++i]);
+        else if (strcmp(a, "--verify") == 0) g_verify = true;
+        else if (strcmp(a, "--compile-only") == 0) compileOnly = true;
+        else if (strcmp(a, "--nocache") == 0) g_cache_enabled = false;
+    }
+    if (g_batch < 1) g_batch = 1;
+    if (g_batch > 64) g_batch = 64;
+    if (g_ctx < 64) g_ctx = 64;
+    if (g_ctx > 4096) g_ctx = 4096;
+    if (g_layers < 1 || g_layers > N_LAYERS_MAX) g_layers = N_LAYERS_MAX;
+    init_rope();
+    work_init(g_batch);
+    if (!engine_load()) {
+        return 3;
+    }
+    if (g_verify) run_verify();
+    if (compileOnly) return 0;
+
+    std::thread reader(stdin_reader);
+    reader.detach();
+    while (true) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> lk(g_cmd.mu);
+            g_cmd.cv.wait(lk, [] { return !g_cmd.q.empty() || g_quit.load(); });
+            if (g_cmd.q.empty()) {
+                if (g_quit.load()) break;
+                continue;
+            }
+            line = g_cmd.q.front();
+            g_cmd.q.pop();
+        }
+        if (line.find("\"gen\"") != std::string::npos) {
+            if (!run_gen(line)) break;
+        } else if (line.find("\"reset\"") != std::string::npos) {
+            g_pos = 0;
+            g_tok_hist.clear();
+            ev("{\"ev\":\"reset\"}");
+        } else if (line.find("\"load\"") != std::string::npos) {
+            // model already loaded at startup
+            ev("{\"ev\":\"loaded\",\"ms\":0,\"layers\":%d,\"batch\":%d,\"ctx\":%d}", g_layers, g_batch, g_ctx);
+        } else if (line.find("\"status\"") != std::string::npos) {
+            ev("{\"ev\":\"status\",\"layers\":%d,\"batch\":%d,\"ctx\":%d,\"pos\":%d,\"rss\":%ld}", g_layers, g_batch, g_ctx, g_pos, read_rss_kb());
+        }
+        if (g_quit.load()) break;
+    }
+    return 0;
+}
