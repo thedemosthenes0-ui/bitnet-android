@@ -137,6 +137,17 @@ static long read_rss_kb() {
     fclose(f);
     return rss;
 }
+static long read_hwm_kb() {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    long hwm = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmHWM:", 6) == 0) hwm = atol(line + 6);
+    }
+    fclose(f);
+    return hwm;
+}
 static void out_line(const std::string& s) {
     fputs(s.c_str(), stdout);
     fputc('\n', stdout);
@@ -830,8 +841,8 @@ static bool engine_load() {
         if (!load_layer(l, &restored, &compiled)) return false;
     }
     if (!load_lmhead(&restored, &compiled)) return false;
-    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"err\":\"%s\"}",
-       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_last_err);
+    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"err\":\"%s\",\"rss\":%ld,\"hwm\":%ld}",
+       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_last_err, read_rss_kb(), read_hwm_kb());
     size_t kv = (size_t)g_layers * g_ctx * KVDIM;
     g_kcache.assign(kv, 0);
     g_vcache.assign(kv, 0);
@@ -1443,7 +1454,7 @@ static void run_verify() {
             cmpvec(tag, exp.data(), got.data(), N);
         };
         ones_probe(0, "qkv_ones");
-        ones_probe(1, "o_ones");
+        for (int r = 0; r < 6; ++r) { char tg[32]; snprintf(tg, sizeof(tg), "o_ones_r%d", r); ones_probe(1, tg); }
         ones_probe(2, "gateup_ones");
         ones_probe(3, "down_ones");
         // lm_head (N=128256) with ones input
@@ -1466,65 +1477,50 @@ static void run_verify() {
         }
     }
 
-    // --- Probe B: fresh ad-hoc nets (no cache), output-width sweep ---
+    // --- Probe B: repeatability — same net run repeatedly, and same shape compiled repeatedly ---
     {
-        auto fresh_probe = [&](int K, int N, int M, int whichReal, const char* tag) {
-            std::vector<int8_t> fw((size_t)N * K, 0);
-            std::vector<float> fsc(N, 1.0f);
-            int N0 = 0;
-            if (whichReal >= 0) {
-                const CpuLayerW& cw = g_cpuw[0];
-                N0 = cw.N[whichReal];
-                memcpy(fw.data(), cw.w[whichReal].data(), (size_t)N0 * K);
-                for (int n = 0; n < N0; ++n) fsc[n] = cw.sc[whichReal][n];
-            } else {
-                N0 = N;
+        auto fresh_repeat = [&](int K, int N, int M, const char* base, int copies, int runs) {
+            for (int c = 0; c < copies; ++c) {
+                std::vector<int8_t> fw((size_t)N * K, 0);
+                std::vector<float> fsc(N, 0.5f);
                 for (int n = 0; n < N; ++n)
                     for (int k = 0; k < K; ++k)
                         fw[(size_t)n * K + k] = (int8_t)((((uint32_t)(n * 131 + k * 17)) % 3) - 1);
-                for (int n = 0; n < N; ++n) fsc[n] = 0.5f;
+                std::vector<float> x(K);
+                for (int k = 0; k < K; ++k) x[k] = (float)((k * 7) % 13 - 6) * 0.02f;
+                std::vector<float> exp(N, 0.f);
+                for (int n = 0; n < N; ++n) {
+                    double acc = 0;
+                    const int8_t* wr = fw.data() + (size_t)n * K;
+                    for (int k = 0; k < K; ++k) acc += (double)x[k] * wr[k];
+                    exp[n] = (float)(acc * fsc[n]);
+                }
+                NpuNet net;
+                bool okb = net_prepare(net, M, K, N, fw.data(), fsc.data(), "", false, base);
+                if (!okb) {
+                    ev("{\"ev\":\"verify\",\"stage\":\"%s_c%d_compilefail\",\"cos\":-3,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", base, c);
+                    continue;
+                }
+                for (int b = 0; b < net.M; ++b)
+                    for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? x[k] : 0.f);
+                std::vector<float> got(N, 0.f);
+                for (int r = 0; r < runs; ++r) {
+                    char tg[64];
+                    snprintf(tg, sizeof(tg), "%s_c%d_r%d", base, c, r);
+                    if (!net_run(net)) {
+                        ev("{\"ev\":\"verify\",\"stage\":\"%s\",\"cos\":-4,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tg);
+                        continue;
+                    }
+                    for (int n = 0; n < N; ++n) got[n] = h2f(net.out[n]);
+                    cmpvec(tg, exp.data(), got.data(), N);
+                }
+                net_release(net);
             }
-            std::vector<float> x(K);
-            for (int k = 0; k < K; ++k) x[k] = whichReal >= 0 ? (float)((k * 13) % 17 - 8) * 0.05f
-                                                              : (float)((k * 7) % 13 - 6) * 0.02f;
-            std::vector<float> exp(N0, 0.f);
-            for (int n = 0; n < N0; ++n) {
-                double acc = 0;
-                const int8_t* wr = fw.data() + (size_t)n * K;
-                for (int k = 0; k < K; ++k) acc += (double)x[k] * wr[k];
-                exp[n] = (float)(acc * fsc[n]);
-            }
-            NpuNet net;
-            bool okb = net_prepare(net, M, K, N, fw.data(), fsc.data(), "", false, tag);
-            if (!okb) {
-                ev("{\"ev\":\"verify\",\"stage\":\"%s\",\"cos\":-3,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
-                return;
-            }
-            for (int b = 0; b < net.M; ++b)
-                for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? x[k] : 0.f);
-            std::vector<float> got(N0, 0.f);
-            if (!net_run(net)) {
-                ev("{\"ev\":\"verify\",\"stage\":\"%s\",\"cos\":-4,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
-            } else {
-                for (int n = 0; n < N0; ++n) got[n] = h2f(net.out[n]);
-                cmpvec(tag, exp.data(), got.data(), N0);
-            }
-            net_release(net);
         };
-        fresh_probe(2560, 512, 16, -1, "N0512_k2560");
-        fresh_probe(2560, 1024, 16, -1, "N1024_k2560");
-        fresh_probe(2560, 1280, 16, -1, "N1280_k2560");
-        fresh_probe(2560, 1536, 16, -1, "N1536_k2560");
-        fresh_probe(2560, 2048, 16, -1, "N2048_k2560");
-        fresh_probe(2560, 2816, 16, -1, "N2816_k2560");
-        fresh_probe(2560, 3072, 16, -1, "N3072_k2560");
-        fresh_probe(2560, 3584, 16, -1, "N3584_k2560");
-        fresh_probe(2560, 5120, 16, -1, "N5120_k2560");
-        fresh_probe(6912, 1280, 16, -1, "N1280_k6912");
-        fresh_probe(6912, 3072, 16, -1, "N3072_k6912");
-        fresh_probe(2560, 2816, 16, 1, "o_pad2816");
-        fresh_probe(2560, 3072, 16, 1, "o_pad3072");
-        fresh_probe(6912, 3072, 16, 3, "down_pad3072");
+        fresh_repeat(2560, 1280, 16, "n1280", 2, 3);
+        fresh_repeat(2560, 512, 16, "n0512", 2, 3);
+        fresh_repeat(2560, 2560, 16, "n2560", 2, 3);
+        fresh_repeat(6912, 3072, 16, "n3072k6912", 1, 3);
     }
 
     memset(w.x.data(), 0, w.x.size() * sizeof(float));

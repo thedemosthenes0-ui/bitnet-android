@@ -1129,6 +1129,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             final String line = "CACHE restored=" + o.optInt("restored") + " compiled=" + o.optInt("compiled")
                     + " store_ok=" + o.optInt("store_ok") + " store_fail=" + o.optInt("store_fail")
                     + " restore_fail=" + o.optInt("restore_fail") + " err=" + o.optString("err", "")
+                    + " rss=" + o.optLong("rss") + " hwm=" + o.optLong("hwm")
                     + " dir=" + o.optString("dir", "");
             ui.post(() -> {
                 diagText.append("\n").append(line);

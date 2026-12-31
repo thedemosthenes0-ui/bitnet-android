@@ -11,8 +11,8 @@ android {
         applicationId = "com.bitnet.android"
         minSdk = 31
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.20-sweep"
+        versionCode = 21
+        versionName = "0.21-repeat"
 
         externalNativeBuild {
             cmake {
