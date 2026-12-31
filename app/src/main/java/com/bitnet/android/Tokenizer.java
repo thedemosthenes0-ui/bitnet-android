@@ -28,14 +28,23 @@ public class Tokenizer {
     public static final int EOT = 128009;
     public static final int END_OF_TEXT = 128001;
 
-    private static final String REGEX =
-            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    // Llama-3 / tiktoken pre-tokenizer regex, compiled as ordered anchored alternatives
+    // (Android's java.util.regex does not support scoped inline flags like (?i:...)).
+    private static final String[] ALT_SRC = {
+            "'s|'t|'re|'ve|'m|'ll|'d",
+            "[^\\r\\n\\p{L}\\p{N}]?\\p{L}+",
+            "\\p{N}{1,3}",
+            " ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*",
+            "\\s*[\\r\\n]+",
+            "\\s+(?!\\S)",
+            "\\s+",
+    };
 
     private final Map<String, Integer> vocab = new HashMap<>(160000);
     private final String[] idToToken = new String[VOCAB];
     private final Map<String, Integer> merges = new HashMap<>(300000);
     private final Map<String, Integer> specials = new HashMap<>(300);
-    private final Pattern splitPat;
+    private final Pattern[] splitAlts;
     private final Pattern specialPat;
 
     private final char[] byteToChar = new char[256];
@@ -57,7 +66,11 @@ public class Tokenizer {
             byteToCharInt[b] = cp;
             if (cp < charToByte.length) charToByte[cp] = b;
         }
-        splitPat = Pattern.compile(REGEX, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS);
+        splitAlts = new Pattern[ALT_SRC.length];
+        for (int i = 0; i < ALT_SRC.length; i++) {
+            int flags = i == 0 ? (Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE) : 0;
+            splitAlts[i] = Pattern.compile(ALT_SRC[i], flags);
+        }
         specialPat = Pattern.compile("<\\|[a-zA-Z0-9_]+\\|>");
     }
 
@@ -167,10 +180,23 @@ public class Tokenizer {
 
     private void encodeOrdinary(String text, List<Integer> out) {
         if (text.isEmpty()) return;
-        Matcher m = splitPat.matcher(text);
-        while (m.find()) {
-            String piece = m.group();
-            bpe(byteLevel(piece), out);
+        int len = text.length();
+        int pos = 0;
+        while (pos < len) {
+            int end = -1;
+            for (Pattern p : splitAlts) {
+                Matcher m = p.matcher(text);
+                m.region(pos, len);
+                if (m.lookingAt() && m.end() > pos) { end = m.end(); break; }
+            }
+            if (end < 0) {
+                // cannot happen for the Llama-3 regex (final \s+ / letter branches cover everything);
+                // stay safe and emit the remaining code point as bytes
+                int cp = text.codePointAt(pos);
+                end = pos + Character.charCount(cp);
+            }
+            bpe(byteLevel(text.substring(pos, end)), out);
+            pos = end;
         }
     }
 
