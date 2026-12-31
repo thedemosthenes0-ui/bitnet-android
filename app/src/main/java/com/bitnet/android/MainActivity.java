@@ -1,6 +1,7 @@
 package com.bitnet.android;
 
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.graphics.Color;
