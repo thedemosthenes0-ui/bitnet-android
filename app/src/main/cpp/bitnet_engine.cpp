@@ -1378,6 +1378,101 @@ static void run_verify() {
     std::vector<float> npu_final(w.x.begin(), w.x.begin() + HIDDEN);
     if (ok) cmpvec("layer0_full", cpu_final.data(), npu_final.data(), HIDDEN);
 
+    // --- inf positions in the bad outputs ---
+    {
+        auto emit_bad = [&](const char* tag, const std::vector<float>& v) {
+            int cnt = 0;
+            std::string pos;
+            for (int i = 0; i < (int)v.size(); ++i) {
+                if (!std::isfinite(v[i]) || fabsf(v[i]) > 100.f) {
+                    if (cnt < 12) { char b[24]; snprintf(b, sizeof(b), "%d:%.3g ", i, v[i]); pos += b; }
+                    cnt++;
+                }
+            }
+            ev("{\"ev\":\"verify\",\"stage\":\"%s_bad\",\"rms_ref\":%.5g,\"cos\":%.6f,\"nan_npu\":0,\"inf_npu\":0,\"count\":%d,\"text\":\"%s\"}",
+               tag, 0.0, 0.0, cnt, pos.c_str());
+        };
+        emit_bad("o", o_n);
+        emit_bad("down", d_n);
+    }
+
+    // --- Probe A: loaded nets with constant-1 input (tests weights+scales alone) ---
+    {
+        auto ones_probe = [&](int which, const char* tag) {
+            NpuNet& net = g_nets[0][which];
+            const int K = net.K, N = net.N;
+            for (int b = 0; b < net.M; ++b)
+                for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? 1.0f : 0.0f);
+            std::vector<float> got(N, 0.f);
+            if (!net_run(net)) {
+                ev("{\"ev\":\"verify\",\"stage\":\"%s_ones\",\"cos\":-2,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
+                return;
+            }
+            for (int n = 0; n < N; ++n) got[n] = h2f(net.out[n]);
+            const CpuLayerW& cw = g_cpuw[0];
+            std::vector<float> exp(N, 0.f);
+            for (int n = 0; n < N; ++n) {
+                int acc = 0;
+                const int8_t* wr = cw.w[which].data() + (size_t)n * K;
+                for (int k = 0; k < K; ++k) acc += wr[k];
+                exp[n] = (float)acc * cw.sc[which][n];
+            }
+            cmpvec(tag, exp.data(), got.data(), N);
+        };
+        ones_probe(0, "qkv_ones");
+        ones_probe(1, "o_ones");
+        ones_probe(2, "gateup_ones");
+        ones_probe(3, "down_ones");
+    }
+
+    // --- Probe B: fresh ad-hoc nets (no cache) with pattern weights ---
+    {
+        auto fresh_probe = [&](int K, int N, int M, bool real, int whichReal, const char* tag) {
+            std::vector<int8_t> fw((size_t)N * K);
+            std::vector<float> fsc(N, 0.5f);
+            if (real) {
+                const CpuLayerW& cw = g_cpuw[0];
+                fw = cw.w[whichReal];
+                fsc = cw.sc[whichReal];
+            } else {
+                for (int n = 0; n < N; ++n)
+                    for (int k = 0; k < K; ++k)
+                        fw[(size_t)n * K + k] = (int8_t)((((uint32_t)(n * 131 + k * 17)) % 3) - 1);
+            }
+            std::vector<float> x(K);
+            for (int k = 0; k < K; ++k) x[k] = real ? (float)((k * 13) % 17 - 8) * 0.05f
+                                                    : (float)((k * 7) % 13 - 6) * 0.02f;
+            std::vector<float> exp(N, 0.f);
+            for (int n = 0; n < N; ++n) {
+                double acc = 0;
+                const int8_t* wr = fw.data() + (size_t)n * K;
+                for (int k = 0; k < K; ++k) acc += (double)x[k] * wr[k];
+                exp[n] = (float)(acc * fsc[n]);
+            }
+            NpuNet net;
+            bool okb = net_prepare(net, M, K, N, fw.data(), fsc.data(), "", false, tag);
+            if (!okb) {
+                ev("{\"ev\":\"verify\",\"stage\":\"%s\",\"cos\":-3,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
+                return;
+            }
+            for (int b = 0; b < net.M; ++b)
+                for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? x[k] : 0.f);
+            std::vector<float> got(N, 0.f);
+            if (!net_run(net)) {
+                ev("{\"ev\":\"verify\",\"stage\":\"%s\",\"cos\":-4,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
+            } else {
+                for (int n = 0; n < N; ++n) got[n] = h2f(net.out[n]);
+                cmpvec(tag, exp.data(), got.data(), N);
+            }
+            net_release(net);
+        };
+        fresh_probe(2560, 2560, 1, false, 0, "fresh_2560x2560_m1");
+        fresh_probe(2560, 2560, 16, false, 0, "fresh_2560x2560_m16");
+        fresh_probe(2560, 3840, 16, false, 0, "fresh_2560x3840_m16");
+        fresh_probe(6912, 2560, 16, false, 0, "fresh_6912x2560_m16");
+        fresh_probe(2560, 2560, 16, true, 1, "fresh_o_real_m16");
+    }
+
     memset(w.x.data(), 0, w.x.size() * sizeof(float));
     g_pos = 0;
     g_tok_hist.clear();

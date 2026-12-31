@@ -1126,11 +1126,12 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             double ms = o.optDouble("ms", 0);
             ui.post(() -> updateLoadProgress(net, layer, src, ms));
         } else if ("verify".equals(ev)) {
+            String extra = o.has("text") ? " cnt=" + o.optInt("count", 0) + " [" + o.optString("text", "") + "]" : "";
             final String line = o.optString("stage", o.optString("after", "?"))
                     + " maxabs=" + o.optString("maxabs", "?") + " cos=" + o.optString("cos", "?")
                     + " rmsN=" + o.optString("rms_npu", "?") + " rmsC=" + o.optString("rms_ref", "?")
                     + " nan/inf=" + o.optString("nan_npu", "?") + "/" + o.optString("inf_npu", "?")
-                    + " maxN=" + o.optString("max_npu", "?");
+                    + " maxN=" + o.optString("max_npu", "?") + extra;
             ui.post(() -> {
                 diagText.append("\n").append(line);
                 refreshWelcomeDiag();
