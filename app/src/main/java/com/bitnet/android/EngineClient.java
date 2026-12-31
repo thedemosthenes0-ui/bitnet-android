@@ -21,6 +21,7 @@ public class EngineClient {
         void onExit(int code);
     }
 
+    private final android.content.Context ctx;
     private Process proc;
     private BufferedWriter stdin;
     private Thread readerThread;
@@ -29,12 +30,14 @@ public class EngineClient {
     private final AtomicInteger gen = new AtomicInteger(0);
     private volatile boolean stopping = false;
 
+    public EngineClient(android.content.Context c) { ctx = c.getApplicationContext(); }
+
     public synchronized boolean isRunning() { return proc != null && proc.isAlive(); }
 
     public synchronized void start(Listener l, String... args) throws Exception {
         stop();
         listener = l;
-        String exe = new File(com.bitnet.android.MainActivity.getAppContext().getApplicationInfo().nativeLibraryDir, "libbitnet_engine.so").getAbsolutePath();
+        String exe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libbitnet_engine.so").getAbsolutePath();
         List<String> cmd = new ArrayList<>();
         cmd.add(exe);
         for (String a : args) cmd.add(a);
@@ -108,6 +111,15 @@ public class EngineClient {
 
     public void stopGen() { send("{\"cmd\":\"stop\"}"); }
     public void reset() { send("{\"cmd\":\"reset\"}"); }
+
+    public void truncate(int pos) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("cmd", "truncate");
+            o.put("pos", pos);
+            send(o.toString());
+        } catch (Throwable ignored) {}
+    }
 
     public synchronized void stop() {
         stopping = true;

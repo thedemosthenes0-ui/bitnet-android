@@ -22,6 +22,7 @@ public class ModelStore {
     public static final String TOKENIZER_CONFIG_FILE = "tokenizer_config.json";
     public static final String CONFIG_FILE = "config.json";
     public static final String UA = "Mozilla/5.0 (Linux; Android 15) BitNetNPU/1.0";
+    public static final String DOWNLOAD_TITLE = "BitNet b1.58 2B4T model";
 
     public static File dir(Context c) {
         File ext = c.getExternalFilesDir(null);
@@ -58,7 +59,7 @@ public class ModelStore {
         try { if (dst.exists()) dst.delete(); } catch (Throwable ignored) {}
         DownloadManager dm = (DownloadManager) c.getSystemService(Context.DOWNLOAD_SERVICE);
         DownloadManager.Request r = new DownloadManager.Request(Uri.parse(HF_BASE + MODEL_FILE));
-        r.setTitle("BitNet b1.58 2B4T model");
+        r.setTitle(DOWNLOAD_TITLE);
         r.setDescription("model.safetensors (1.18 GB)");
         r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
         r.addRequestHeader("User-Agent", UA);
@@ -66,6 +67,29 @@ public class ModelStore {
         r.setMimeType("application/octet-stream");
         r.setDestinationInExternalFilesDir(c, null, "model/" + MODEL_FILE);
         try { return dm.enqueue(r); } catch (Throwable t) { return -1; }
+    }
+
+    /** Finds an in-progress (running/pending/paused) download started by this app, or -1. */
+    public static long findOngoing(Context c) {
+        DownloadManager dm = (DownloadManager) c.getSystemService(Context.DOWNLOAD_SERVICE);
+        Cursor cur = null;
+        try {
+            DownloadManager.Query q = new DownloadManager.Query();
+            q.setFilterByStatus(DownloadManager.STATUS_RUNNING | DownloadManager.STATUS_PENDING | DownloadManager.STATUS_PAUSED);
+            cur = dm.query(q);
+            while (cur != null && cur.moveToNext()) {
+                int ti = cur.getColumnIndex(DownloadManager.COLUMN_TITLE);
+                String title = ti >= 0 ? cur.getString(ti) : "";
+                if (DOWNLOAD_TITLE.equals(title)) {
+                    int ii = cur.getColumnIndex(DownloadManager.COLUMN_ID);
+                    return cur.getLong(ii);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cur != null) try { cur.close(); } catch (Throwable ignored) {}
+        }
+        return -1;
     }
 
     /** [bytesDownloaded, totalBytes, status] (DownloadManager status codes). */

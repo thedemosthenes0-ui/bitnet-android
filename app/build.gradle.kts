@@ -11,8 +11,8 @@ android {
         applicationId = "com.bitnet.android"
         minSdk = 31
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.12-engine"
+        versionCode = 13
+        versionName = "0.13-agent"
 
         externalNativeBuild {
             cmake {
@@ -61,4 +61,8 @@ android {
             signingConfig = signingConfigs.getByName("stable")
         }
     }
+}
+
+dependencies {
+    implementation("org.mozilla:rhino:1.7.15")
 }

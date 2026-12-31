@@ -1320,6 +1320,14 @@ int main(int argc, char** argv) {
         }
         if (line.find("\"gen\"") != std::string::npos) {
             if (!run_gen(line)) break;
+        } else if (line.find("\"truncate\"") != std::string::npos) {
+            int p = (int)jnum(line, "pos", g_pos);
+            if (p < 0) p = 0;
+            if (p > g_pos) p = g_pos;
+            if (p > g_ctx) p = g_ctx;
+            g_pos = p;
+            while ((int)g_tok_hist.size() > p) g_tok_hist.pop_back();
+            ev("{\"ev\":\"truncated\",\"pos\":%d}", g_pos);
         } else if (line.find("\"reset\"") != std::string::npos) {
             g_pos = 0;
             g_tok_hist.clear();
