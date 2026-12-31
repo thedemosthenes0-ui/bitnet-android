@@ -29,6 +29,34 @@ public class EngineClient {
     private Listener listener;
     private final AtomicInteger gen = new AtomicInteger(0);
     private volatile boolean stopping = false;
+    private final java.util.ArrayDeque<String> tail = new java.util.ArrayDeque<>();
+    private java.io.PrintWriter logw;
+
+    public synchronized String logTail(int n) {
+        StringBuilder sb = new StringBuilder();
+        int skip = Math.max(0, tail.size() - n);
+        int i = 0;
+        for (String s : tail) {
+            if (i++ < skip) continue;
+            sb.append(s).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private synchronized void record(long t0, String line) {
+        String s = "+" + (System.currentTimeMillis() - t0) + "ms " + line;
+        tail.addLast(s);
+        while (tail.size() > 80) tail.removeFirst();
+        try {
+            if (logw == null) {
+                java.io.File f = new java.io.File(ctx.getExternalFilesDir(null), "engine.log");
+                logw = new java.io.PrintWriter(new java.io.BufferedWriter(new java.io.OutputStreamWriter(
+                        new java.io.FileOutputStream(f, false), StandardCharsets.UTF_8)));
+            }
+            logw.println(s);
+            logw.flush();
+        } catch (Throwable ignored) {}
+    }
 
     public EngineClient(android.content.Context c) { ctx = c.getApplicationContext(); }
 
@@ -46,10 +74,12 @@ public class EngineClient {
         proc = pb.start();
         stdin = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8));
         stopping = false;
+        final long t0 = System.currentTimeMillis();
         readerThread = new Thread(() -> {
             try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8), 65536)) {
                 String line;
                 while ((line = br.readLine()) != null) {
+                    record(t0, line);
                     if (line.startsWith("{")) {
                         try {
                             JSONObject o = new JSONObject(line);
@@ -73,6 +103,7 @@ public class EngineClient {
         waitThread = new Thread(() -> {
             int code = -1;
             try { code = p.waitFor(); } catch (Throwable ignored) {}
+            try { Thread.sleep(150); } catch (Throwable ignored) {}
             Listener ll = listener;
             if (ll != null) ll.onExit(code);
         }, "engine-wait");

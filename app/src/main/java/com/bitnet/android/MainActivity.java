@@ -89,10 +89,11 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
     private TextView tvSitesCount;
 
     // load overlay
-    private TextView tvLoadTitle, tvLoadDetail, tvLoadPct, btnRetry;
+    private TextView tvLoadTitle, tvLoadDetail, tvLoadPct, btnRetry, tvLoadLog;
     private ProgressBar loadProgress;
     private long loadStart = 0;
     private boolean loadFailed = false;
+    private String lastLoadDetail = "";
 
     // engine
     private EngineClient engine;
@@ -845,6 +846,14 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
         tvLoadPct.setGravity(Gravity.CENTER);
         loadOverlay.addView(tvLoadPct, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
 
+        tvLoadLog = monoText("", 8.5f, 0xFF7A8088, false);
+        tvLoadLog.setLineSpacing(0, 1.15f);
+        tvLoadLog.setGravity(Gravity.START);
+        tvLoadLog.setVisibility(View.GONE);
+        tvLoadLog.setBackground(roundBg(PANEL2, 10));
+        tvLoadLog.setPadding(dp(10), dp(8), dp(10), dp(8));
+        loadOverlay.addView(tvLoadLog, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 16, 0, 0));
+
         btnRetry = monoText("RETRY", 12f, BG, true);
         btnRetry.setBackground(roundBg(TEXT, 20));
         btnRetry.setPadding(dp(22), dp(11), dp(22), dp(11));
@@ -857,9 +866,12 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
 
     private void showLoadOverlay(String title, String detail) {
         loadFailed = false;
+        lastLoadDetail = detail == null ? "" : detail;
         tvLoadTitle.setText(title);
         tvLoadDetail.setText(detail);
         tvLoadPct.setText("");
+        tvLoadLog.setVisibility(View.GONE);
+        tvLoadLog.setText("");
         loadProgress.setProgress(0);
         btnRetry.setVisibility(View.GONE);
         loadOverlay.setVisibility(View.VISIBLE);
@@ -869,7 +881,13 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
     private void showLoadError(String msg) {
         loadFailed = true;
         tvLoadTitle.setText("ENGINE ERROR");
-        tvLoadDetail.setText(msg == null ? "unknown error" : msg);
+        String m = msg == null ? "unknown error" : msg;
+        tvLoadDetail.setText(m + (lastLoadDetail.isEmpty() ? "" : "\nlast: " + lastLoadDetail));
+        String t = engine != null ? engine.logTail(16) : "";
+        if (!t.isEmpty()) {
+            tvLoadLog.setText(t);
+            tvLoadLog.setVisibility(View.VISIBLE);
+        }
         btnRetry.setVisibility(View.VISIBLE);
         loadOverlay.setVisibility(View.VISIBLE);
     }
@@ -898,6 +916,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
         loadProgress.setProgress(Math.min(1000, count * 1000 / 121));
         tvLoadPct.setText(count + " / 121");
         long secs = (SystemClock.uptimeMillis() - loadStart) / 1000;
+        lastLoadDetail = detail + " · " + secs + "s";
         tvLoadDetail.setText(detail + "\n" + secs + "s elapsed");
     }
 

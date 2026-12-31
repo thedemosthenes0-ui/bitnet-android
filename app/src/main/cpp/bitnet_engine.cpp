@@ -34,6 +34,9 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
+#include <unwind.h>
+#include <signal.h>
+#include <exception>
 #include <android/log.h>
 
 #ifndef M_PI
@@ -41,6 +44,61 @@
 #endif
 
 static const char* TAG = "BitNetEngine";
+
+// ---------------------------------------------------------------------------
+// Crash diagnostics: async-signal-safe-ish stack dump to stderr (merged into
+// the engine log by EngineClient).
+// ---------------------------------------------------------------------------
+struct BtState { uintptr_t pcs[40]; int n; int skip; };
+static _Unwind_Reason_Code bt_cb(struct _Unwind_Context* ctx, void* arg) {
+    BtState* b = (BtState*)arg;
+    if (b->skip > 0) { b->skip--; return _URC_NO_REASON; }
+    if (b->n < 40) {
+        b->pcs[b->n++] = _Unwind_GetIP(ctx);
+    }
+    return _URC_NO_REASON;
+}
+static void wr(const char* s) {
+    size_t n = strlen(s);
+    ssize_t r = write(2, s, n);
+    (void)r;
+}
+static void crash_handler(int sig) {
+    char buf[512];
+    snprintf(buf, sizeof(buf), "\n[crash] signal=%d (%s)\n", sig,
+             sig == SIGABRT ? "SIGABRT" : sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" :
+             sig == SIGILL ? "SIGILL" : sig == SIGFPE ? "SIGFPE" : "?");
+    wr(buf);
+    BtState st{};
+    st.skip = 1;
+    _Unwind_Backtrace(bt_cb, &st);
+    for (int i = 0; i < st.n; ++i) {
+        Dl_info di;
+        memset(&di, 0, sizeof(di));
+        if (dladdr((void*)st.pcs[i], &di) && di.dli_fname) {
+            unsigned long off = di.dli_fbase ? (unsigned long)(st.pcs[i] - (uintptr_t)di.dli_fbase) : 0;
+            snprintf(buf, sizeof(buf), "  #%02d %s+0x%lx%s%s\n", i,
+                     strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname,
+                     off, di.dli_sname ? " sym=" : "", di.dli_sname ? di.dli_sname : "");
+        } else {
+            snprintf(buf, sizeof(buf), "  #%02d 0x%llx\n", i, (unsigned long long)st.pcs[i]);
+        }
+        wr(buf);
+    }
+    _exit(128 + sig);
+}
+static void install_crash_handlers() {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = crash_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+}
 
 // ---------------------------------------------------------------------------
 // Model architecture constants (BitNet b1.58 2B4T, config.json)
@@ -1279,6 +1337,7 @@ static void stdin_reader() {
 }
 
 int main(int argc, char** argv) {
+    install_crash_handlers();
     bool compileOnly = false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -1298,10 +1357,24 @@ int main(int argc, char** argv) {
     if (g_layers < 1 || g_layers > N_LAYERS_MAX) g_layers = N_LAYERS_MAX;
     init_rope();
     work_init(g_batch);
-    if (!engine_load()) {
+    bool loadedOk = false;
+    try {
+        loadedOk = engine_load();
+    } catch (const std::exception& e) {
+        ev("{\"ev\":\"error\",\"msg\":\"load exception: %s\"}", json_escape(e.what()).c_str());
+        return 4;
+    } catch (...) {
+        ev("{\"ev\":\"error\",\"msg\":\"load exception: unknown\"}");
+        return 4;
+    }
+    if (!loadedOk) {
         return 3;
     }
-    if (g_verify) run_verify();
+    if (g_verify) {
+        try { run_verify(); } catch (const std::exception& e) {
+            ev("{\"ev\":\"error\",\"msg\":\"verify exception: %s\"}", json_escape(e.what()).c_str());
+        }
+    }
     if (compileOnly) return 0;
 
     std::thread reader(stdin_reader);
@@ -1319,7 +1392,15 @@ int main(int argc, char** argv) {
             g_cmd.q.pop();
         }
         if (line.find("\"gen\"") != std::string::npos) {
-            if (!run_gen(line)) break;
+            bool cont = false;
+            try { cont = run_gen(line); } catch (const std::exception& e) {
+                ev("{\"ev\":\"error\",\"msg\":\"gen exception: %s\"}", json_escape(e.what()).c_str());
+                cont = true;
+            } catch (...) {
+                ev("{\"ev\":\"error\",\"msg\":\"gen exception: unknown\"}");
+                cont = true;
+            }
+            if (!cont) break;
         } else if (line.find("\"truncate\"") != std::string::npos) {
             int p = (int)jnum(line, "pos", g_pos);
             if (p < 0) p = 0;
