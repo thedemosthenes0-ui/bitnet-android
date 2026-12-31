@@ -54,9 +54,10 @@ jobs:
           NDKROOT="$SDK/ndk/$NDK_VERSION"
           ls "$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin" | head -3
           CXX="$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
-          "$CXX" -O2 -std=c++17 -DBITNET_PROBE_MAIN app/src/main/cpp/npu_probe.cpp -o npu_probe_cli -llog -ldl
+          "$CXX" -O2 -std=c++17 -DBITNET_PROBE_MAIN -static-libstdc++ -static-libgcc app/src/main/cpp/npu_probe.cpp -o npu_probe_cli -llog -ldl
           ls -lh npu_probe_cli
           file npu_probe_cli
+          "$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d npu_probe_cli | grep NEEDED || true
           mkdir -p app/src/main/jniLibs/arm64-v8a
           cp npu_probe_cli app/src/main/jniLibs/arm64-v8a/libnpucli.so
           chmod +x app/src/main/jniLibs/arm64-v8a/libnpucli.so
