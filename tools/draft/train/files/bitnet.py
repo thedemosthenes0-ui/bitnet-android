@@ -37,8 +37,9 @@ class BitNet:
         a, b = x[..., :64].float(), x[..., 64:].float()
         return torch.cat([a * c - b * n, b * c + a * n], -1).half()
 
-    def forward(s, ids, pos, mask, cache=None, at=0, taps=()):
-        """mask: bool [B,1,T,S]. cache: (K,V) [L,B,5,S,128]. Returns the final hidden state (normed) and the tapped residuals."""
+    def forward(s, ids, pos, mask, cache=None, at=0, taps=(), slot=None, lim=0):
+        """mask: bool [B,1,T,S]. cache: (K,V) [L,B,5,S,128]. Returns the final hidden state (normed) and the tapped residuals.
+        slot [B]: the cache rows of this batch; every row then writes at its own pos, and sees the first lim positions."""
         B, T = ids.shape
         x = F.embedding(ids, s.E).float(); out = []
         m4 = mask.expand(-1, -1, T, -1).repeat(1, 1, 4, 1)
@@ -48,7 +49,10 @@ class BitNet:
             q = s.rope(y[..., :2560].reshape(B, T, 20, 128).transpose(1, 2), pos)
             k = s.rope(y[..., 2560:3200].reshape(B, T, 5, 128).transpose(1, 2), pos)
             v = y[..., 3200:].reshape(B, T, 5, 128).transpose(1, 2).half()
-            if cache is not None:
+            if slot is not None:
+                for c, n in zip(cache, (k, v)): c[l][slot[:, None], :, pos] = n.transpose(1, 2)
+                k, v = (c[l][:, :, :lim] if B == c.shape[1] else c[l][slot, :, :lim] for c in cache)
+            elif cache is not None:
                 cache[0][l][:, :, at:at + T] = k; cache[1][l][:, :, at:at + T] = v
                 k, v = cache[0][l][:, :, :at + T], cache[1][l][:, :, :at + T]
             # the 4 query heads that share a key head become extra query rows: no copy of K and V

@@ -45,6 +45,8 @@
 #include <exception>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
+#include <memory>
+#include "draft.h"
 #include <arm_neon.h>
 #include <sched.h>
 #include <spawn.h>
@@ -407,12 +409,14 @@ static void unpack_ternary(const uint8_t* packed, int N, int K, int8_t* out) {
 // ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
-static const char* NET_VERSION = "f1";      // bump when a graph changes: invalidates compiled nets
+static const char* NET_VERSION = "f2";      // bump when a graph changes: invalidates compiled nets
 static const int PREFILL = 32;              // rows of the prompt nets
 static const int PAD_N = 3584;              // N=2560 FCs compile to garbage on Neuron 10.1.4; pad, then slice
 static const float XS = 1.0f / 16.0f;       // the residual reaches 1.6e5 (> fp16 max), carry it scaled
 static std::string g_model_path, g_cache_dir;
 static int g_ctx = 2048;
+static int g_rows = 1;                       // tokens per pass while writing: the next one and the drafted ones after it
+static std::string g_draft_path;              // no draft model: one row, guesses only from repeated text
 static int g_threads = 4;
 static int g_jobs = 4;
 
@@ -542,15 +546,18 @@ struct Net {
 static Net g_tail, g_pre[N_NETS];
 // Writing runs on "groups": GROUP_LAYERS whole layers, attention included, in one dispatch. They see the whole KV cache,
 // so their graph depends on the context size. Prompts and drafted tokens use the PREFILL nets, attention on the CPU.
-static const int GROUP = 100;               // Job::M of a group net
+static const int GROUP = 100;               // Job::M of a group net, + tier
+// The groups read the whole window on every pass, so short chats run on nets with half the window (tier 0).
+static const int TIERS = 2;
+static int tier_ctx(int t) { return t ? g_ctx : g_ctx / 2; }
 static const int GROUP_LAYERS = 6, N_GROUPS = N_LAYERS_MAX / GROUP_LAYERS;
-static Net g_grp[N_GROUPS];
+static Net g_grp[TIERS][N_GROUPS];
 static bool g_force_rows = false;  // --bench, self test
 
 static std::string net_label(int M, int idx) {
     char b[48];
-    if (M == GROUP) snprintf(b, sizeof(b), "%s_w%d_s%d", NET_VERSION, g_ctx, idx);
-    else snprintf(b, sizeof(b), "%s_m%d_n%02d", NET_VERSION, M, idx);
+    if (M >= GROUP) snprintf(b, sizeof(b), "%s_w%d_r%d_s%d", NET_VERSION, tier_ctx(M - GROUP), g_rows, idx);
+    else snprintf(b, sizeof(b), "%s_m%d_n%02d", NET_VERSION, M == 1 ? g_rows : M, idx);
     return b;
 }
 static std::string net_marker(int M, int idx) { return g_cache_dir + "/" + net_label(M, idx) + ".ok"; }
@@ -622,43 +629,51 @@ static uint32_t add_head(Graph& g, uint32_t x, uint32_t M, std::vector<int8_t>& 
     return g.fc(h, tw, M, V);
 }
 
-static uint32_t add_rope(Graph& g, uint32_t x, uint32_t c, uint32_t s, uint32_t R) {
-    const Dims d{NKV, 1, R, HD / 2};
+static uint32_t add_rope(Graph& g, uint32_t x, uint32_t c, uint32_t s, uint32_t M, uint32_t R) {
+    const Dims d{NKV, M, R, HD / 2};
     uint32_t a = g.part(x, {0, 0, 0, 0}, d), b = g.part(x, {0, 0, 0, HD / 2}, d);
-    return g.concat(g.bin(OP_SUB, g.mul(a, c, d), g.mul(b, s, d), d), g.add(g.mul(b, c, d), g.mul(a, s, d), d), 3, {NKV, 1, R, HD});
+    return g.concat(g.bin(OP_SUB, g.mul(a, c, d), g.mul(b, s, d), d), g.add(g.mul(b, c, d), g.mul(a, s, d), d), 3, {NKV, M, R, HD});
 }
 
-// inputs  x[1,H] cos,sin[1,1,1,HD/2] mask[1,4,W+1], then K,V[5,W,HD] per layer
-// outputs x[1,H] (the last group: a,x for the tail net), then the new k,v[5,1,HD] per layer
-static void add_group(Graph& g, int idx, std::list<std::vector<int8_t>>& w, Dims& ins, Dims& outs) {
-    const uint32_t W = g_ctx, T = W + 1, H = HIDDEN, R = GQA_REP;
-    uint32_t x = g.f16({1, H}), co = g.f16({1, 1, 1, HD / 2}), si = g.f16({1, 1, 1, HD / 2}), mask = g.f16({1, R, T}), a = 0;
+// M rows (the next token and the drafted ones after it)
+// inputs  x[M,H] cos,sin[1,M,1,HD/2] mask[1,M*4,W+M], then K,V[5,W,HD] per layer
+// outputs x[M,H] (the last group: a,x for the tail net), then the new k,v[5,M,HD] per layer
+static void add_group(Graph& g, int tier, int idx, std::list<std::vector<int8_t>>& w, Dims& ins, Dims& outs) {
+    const uint32_t M = g_rows, W = tier_ctx(tier), T = W + M, H = HIDDEN, R = GQA_REP, Q = M * R;
+    uint32_t x = g.f16({M, H}), co = g.f16({1, M, 1, HD / 2}), si = g.f16({1, M, 1, HD / 2}), mask = g.f16({1, Q, T}), a = 0;
     ins = {x, co, si, mask};
     Dims kv;
+    // [M, heads*HD] -> [NKV, M, r, HD]
+    auto heads = [&](uint32_t y, uint32_t r) {
+        if (M == 1) return g.reshape(y, {NKV, 1, r, HD});
+        return g.transpose(g.reshape(y, {M, NKV, r, HD}), {1, 0, 2, 3}, {NKV, M, r, HD});
+    };
     for (int l = idx * GROUP_LAYERS; l < (idx + 1) * GROUP_LAYERS; ++l) {
         uint32_t K = g.f16({NKV, W, HD}), V = g.f16({NKV, W, HD});
         ins.push_back(K);
         ins.push_back(V);
         w.emplace_back();
-        uint32_t y = add_qkv(g, x, l, 1, w.back());
-        uint32_t q = g.reshape(g.slice(y, 0, HIDDEN, 1), {NKV, 1, R, HD});
-        uint32_t k = g.reshape(g.slice(y, HIDDEN, KVDIM, 1), {NKV, 1, 1, HD}), v = g.reshape(g.slice(y, HIDDEN + KVDIM, KVDIM, 1), {NKV, 1, HD});
-        q = g.reshape(g.mul(add_rope(g, q, co, si, R), g.cvec({1, 1, 1, 1}, &ATTN_SCALE, 1), {NKV, 1, R, HD}), {NKV, R, HD});
-        k = g.reshape(add_rope(g, k, co, si, 1), {NKV, 1, HD});
+        uint32_t y = add_qkv(g, x, l, M, w.back());
+        uint32_t q = heads(g.slice(y, 0, HIDDEN, M), R), k = heads(g.slice(y, HIDDEN, KVDIM, M), 1);
+        uint32_t v = g.reshape(heads(g.slice(y, HIDDEN + KVDIM, KVDIM, M), 1), {NKV, M, HD});
+        q = g.reshape(g.mul(add_rope(g, q, co, si, M, R), g.cvec({1, 1, 1, 1}, &ATTN_SCALE, 1), {NKV, M, R, HD}), {NKV, Q, HD});
+        k = g.reshape(add_rope(g, k, co, si, M, 1), {NKV, M, HD});
         kv.push_back(k);
         kv.push_back(v);
-        // the cache and the new token are scored apart: joining K and k first would copy the whole cache
-        uint32_t s = g.add(g.concat(g.matmul(q, K, true, {NKV, R, W}), g.matmul(q, k, true, {NKV, R, 1}), 2, {NKV, R, T}), mask, {NKV, R, T});
-        uint32_t beta = g.operand(N_FLOAT16, {}), p = g.f16({NKV, R, T});
+        // the cache and the new tokens are scored apart: joining K and k first would copy the whole cache
+        uint32_t s = g.add(g.concat(g.matmul(q, K, true, {NKV, Q, W}), g.matmul(q, k, true, {NKV, Q, M}), 2, {NKV, Q, T}), mask, {NKV, Q, T});
+        uint32_t beta = g.operand(N_FLOAT16, {}), p = g.f16({NKV, Q, T});
         uint16_t one = f2h(1.f);
         g.value(beta, &one, 2);
         g.op(OP_SOFTMAX, {s, beta}, {p});
-        uint32_t old = g.matmul(g.part(p, {0, 0, 0}, {NKV, R, W}), V, false, {NKV, R, HD});
-        uint32_t own = g.matmul(g.part(p, {0, 0, (int)W}, {NKV, R, 1}), v, false, {NKV, R, HD});
-        a = g.reshape(g.add(old, own, {NKV, R, HD}), {1, H});
+        uint32_t old = g.matmul(g.part(p, {0, 0, 0}, {NKV, Q, W}), V, false, {NKV, Q, HD});
+        uint32_t own = g.matmul(g.part(p, {0, 0, (int)W}, {NKV, Q, M}), v, false, {NKV, Q, HD});
+        a = g.add(old, own, {NKV, Q, HD});
+        if (M > 1) a = g.transpose(g.reshape(a, {NKV, M, R, HD}), {1, 0, 2, 3}, {M, NKV, R, HD});
+        a = g.reshape(a, {M, H});
         if (l == N_LAYERS_MAX - 1) break;  // the tail net does the rest of the last layer
         std::vector<int8_t> r[3];
-        x = add_rest(g, a, x, l, 1, r);
+        x = add_rest(g, a, x, l, M, r);
         for (auto& z : r) w.push_back(std::move(z));
     }
     if (idx == N_GROUPS - 1) outs = {a, x}; else outs = {x};
@@ -667,12 +682,12 @@ static void add_group(Graph& g, int idx, std::list<std::vector<int8_t>>& w, Dims
 
 static bool net_build(Net& net, int M, int idx, std::string& err) {
     Graph g;
-    const uint32_t m = M, H = HIDDEN;
+    const uint32_t m = M == 1 ? g_rows : M, H = HIDDEN;
     std::vector<int8_t> w[3], wq;
     std::vector<float> sc;
     std::list<std::vector<int8_t>> gw;
     Dims ins, outs;
-    if (M == GROUP) add_group(g, idx, gw, ins, outs);
+    if (M >= GROUP) add_group(g, M - GROUP, idx, gw, ins, outs);
     else if (idx == 0) {
         uint32_t x = g.f16({m, H});
         ins = {x};
@@ -712,6 +727,7 @@ static bool net_build(Net& net, int M, int idx, std::string& err) {
         if (g_api.compSetOptHint) g_api.compSetOptHint(net.comp, 1);         // LOW_LATENCY
         if (g_api.compSetPreference) g_api.compSetPreference(net.comp, 3);   // TURBO_BOOST
         if (g_api.compSetPriority) g_api.compSetPriority(net.comp, 110);     // HIGH
+        if (g_api.compSetOptString) g_api.compSetOptString(net.comp, "--mdla-opt-wt=1");  // packed weights: 20 % faster, same bits
         rc = g_api.compFinish(net.comp);
         if (rc == 0) break;
         if (attempt == 1) return fail("compile rc=" + std::to_string(rc));
@@ -735,7 +751,7 @@ static std::vector<Job> all_jobs() {
     std::vector<Job> v;
     v.push_back({1, N_NETS - 1});
     for (int i = 0; i < N_NETS - 1; ++i) v.push_back({PREFILL, i});
-    for (int i = 0; i < N_GROUPS; ++i) v.push_back({GROUP, i});
+    for (int t = 0; t < TIERS; ++t) for (int i = 0; i < N_GROUPS; ++i) v.push_back({GROUP + t, i});
     return v;
 }
 static void mark(const Job& j) { int fd = open(net_marker(j.M, j.idx).c_str(), O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
@@ -762,15 +778,15 @@ static void run_workers(int n, bool groups) {
     std::vector<std::string> lists(n);
     int k = 0;
     for (const Job& j : all_jobs()) {
-        if (file_exists(net_marker(j.M, j.idx)) || (n > 1 && (j.M == GROUP) != groups) || (n > 1 && j.M == 1 && j.idx == N_NETS - 1)) continue;
+        if (file_exists(net_marker(j.M, j.idx)) || (n > 1 && (j.M >= GROUP) != groups) || (n > 1 && j.M == 1 && j.idx == N_NETS - 1)) continue;
         std::string& s = lists[k++ % n];
         s += (s.empty() ? "" : ",") + std::to_string(j.M) + ":" + std::to_string(j.idx);
     }
     std::vector<pid_t> pids;
-    const std::string ctx = std::to_string(g_ctx);
+    const std::string ctx = std::to_string(g_ctx), nrows = std::to_string(g_rows);
     for (const std::string& s : lists) {
         if (s.empty()) continue;
-        const char* av[] = {"/proc/self/exe", "--model", g_model_path.c_str(), "--cache", g_cache_dir.c_str(), "--worker", s.c_str(), "--ctx", ctx.c_str(), nullptr};
+        const char* av[] = {"/proc/self/exe", "--model", g_model_path.c_str(), "--cache", g_cache_dir.c_str(), "--worker", s.c_str(), "--ctx", ctx.c_str(), "--nrows", nrows.c_str(), nullptr};
         pid_t p;
         if (posix_spawn(&p, "/proc/self/exe", nullptr, nullptr, (char* const*)av, environ) == 0) pids.push_back(p);
     }
@@ -779,7 +795,7 @@ static void run_workers(int n, bool groups) {
         for (pid_t& p : pids) if (p > 0) { int st; if (waitpid(p, &st, WNOHANG) == p) p = -1; else alive = true; }
         int done = 0, total = 0;  // weighted by compile time
         for (const Job& j : all_jobs()) {
-            const int w = j.M == GROUP ? 12 : j.M == 1 && j.idx == N_NETS - 1 ? 8 : 1;
+            const int w = j.M >= GROUP ? 12 : j.M == 1 && j.idx == N_NETS - 1 ? 8 : 1;
             total += w;
             if (file_exists(net_marker(j.M, j.idx))) done += w;
         }
@@ -866,8 +882,9 @@ static void flush(const __fp16* p, size_t n) {
     __asm__ volatile("dsb sy");
 }
 static Shm g_k[N_LAYERS_MAX], g_v[N_LAYERS_MAX];  // KV cache: [kv head][ctx][HD] per layer
-static Shm g_x[2], g_a, g_qkv, g_hidden, g_logits, g_mask, g_rc, g_rs, g_kv;
-static inline __fp16* kv_at(Shm* c, int l, int kvh, int pos) { return c[l].p + ((size_t)kvh * g_ctx + pos) * HD; }
+static Shm g_x[2], g_a, g_qkv, g_hidden, g_logits, g_mask[TIERS], g_rc, g_rs, g_kv;
+static int g_tier = 0;  // window in use; the cache is laid out for it
+static inline __fp16* kv_at(Shm* c, int l, int kvh, int pos) { return c[l].p + ((size_t)kvh * tier_ctx(g_tier) + pos) * HD; }
 
 struct Bind { const Shm& b; size_t n; };
 static bool bind_io(Net& net, const std::vector<Bind>& in, const std::vector<Bind>& out) {
@@ -881,26 +898,32 @@ static bool make_buffers() {
     bool ok = true;
     for (Shm& b : g_k) ok = ok && b.make(kv);
     for (Shm& b : g_v) ok = ok && b.make(kv);
-    for (Shm& b : g_x) ok = ok && b.make(M * HIDDEN);
-    ok = ok && g_a.make(M * HIDDEN) && g_qkv.make(M * QKVN) && g_hidden.make(HIDDEN) && g_logits.make(VOCAB) &&
-         g_mask.make((size_t)GQA_REP * (g_ctx + 1)) && g_rc.make(HD / 2) && g_rs.make(HD / 2) && g_kv.make((size_t)GROUP_LAYERS * 2 * KVDIM);
-    if (ok) for (size_t i = 0; i < (size_t)GQA_REP * (g_ctx + 1); ++i) g_mask.p[i] = i % (g_ctx + 1) == (size_t)g_ctx ? 0.f : -20000.f;
-    if (ok) flush(g_mask.p, (size_t)GQA_REP * (g_ctx + 1));
+    for (Shm& b : g_x) ok = ok && b.make((M + g_rows) * HIDDEN);
+    ok = ok && g_a.make((M + g_rows) * HIDDEN) && g_qkv.make(M * QKVN) && g_hidden.make((size_t)g_rows * HIDDEN) && g_logits.make((size_t)g_rows * VOCAB) &&
+         g_rc.make((size_t)g_rows * HD / 2) && g_rs.make((size_t)g_rows * HD / 2) && g_kv.make((size_t)GROUP_LAYERS * 2 * KVDIM * g_rows);
+    for (int t = 0; t < TIERS && ok; ++t) {  // every row sees the cache (opened in forward_groups) and the rows up to itself
+        const int W = tier_ctx(t), T = W + g_rows;
+        ok = g_mask[t].make((size_t)GQA_REP * g_rows * T);
+        for (int q = 0; q < GQA_REP * g_rows && ok; ++q) for (int c = 0; c < T; ++c) g_mask[t].p[(size_t)q * T + c] = c >= W && c - W <= q / GQA_REP ? 0.f : -20000.f;
+        if (ok) flush(g_mask[t].p, (size_t)GQA_REP * g_rows * T);
+    }
     return ok;
 }
 static bool bind_net(Net& n, int M, int idx) {
-    const size_t H = HIDDEN, P = PREFILL * H, Q = (size_t)PREFILL * QKVN, kv = (size_t)NKV * g_ctx * HD;
-    if (M == GROUP) {
-        std::vector<Bind> in = {{g_x[idx % 2], H}, {g_rc, HD / 2}, {g_rs, HD / 2}, {g_mask, (size_t)GQA_REP * (g_ctx + 1)}}, out;
+    const size_t H = HIDDEN, P = PREFILL * H, Q = (size_t)PREFILL * QKVN;
+    if (M >= GROUP) {
+        const int t = M - GROUP;
+        const size_t R = g_rows, W = tier_ctx(t), kv = (size_t)NKV * W * HD;
+        std::vector<Bind> in = {{g_x[idx % 2], R * H}, {g_rc, R * HD / 2}, {g_rs, R * HD / 2}, {g_mask[t], GQA_REP * R * (W + R)}}, out;
         for (int l = idx * GROUP_LAYERS; l < (idx + 1) * GROUP_LAYERS; ++l) { in.push_back({g_k[l], kv}); in.push_back({g_v[l], kv}); }
-        if (idx == N_GROUPS - 1) out.push_back({g_a, H});
-        out.push_back({g_x[(idx + 1) % 2], H});
+        if (idx == N_GROUPS - 1) out.push_back({g_a, R * H});
+        out.push_back({g_x[(idx + 1) % 2], R * H});
         if (!bind_io(n, in, out)) return false;
         int rc = 0, o = (int)out.size();
-        for (int i = 0; i < GROUP_LAYERS * 2; ++i) rc |= g_api.execSetOutputMem(n.exec, o + i, nullptr, g_kv.mem, (size_t)i * KVDIM * 2, KVDIM * 2);
+        for (int i = 0; i < GROUP_LAYERS * 2; ++i) rc |= g_api.execSetOutputMem(n.exec, o + i, nullptr, g_kv.mem, i * R * KVDIM * 2, R * KVDIM * 2);
         return rc == 0;
     }
-    if (M == 1) return bind_io(n, {{g_a, H}, {g_x[1], H}}, {{g_hidden, H}, {g_logits, VOCAB}});
+    if (M == 1) return bind_io(n, {{g_a, g_rows * H}, {g_x[1], g_rows * H}}, {{g_hidden, g_rows * H}, {g_logits, (size_t)g_rows * VOCAB}});
     if (idx == 0) return bind_io(n, {{g_x[0], P}}, {{g_qkv, Q}});
     return bind_io(n, {{g_a, P}, {g_x[(idx - 1) % 2], P}}, {{g_x[idx % 2], P}, {g_qkv, Q}});
 }
@@ -1025,18 +1048,22 @@ static bool net_run(Net& n) {
     return rc == 0;
 }
 
-// Last half layer and output layer for one row of the newest pass.
-static bool tail(int row) {
+// Last half layer and output layer for g_rows rows of the newest pass, from `first` on.
+static int g_row = 0;  // the row that the sampler reads
+static bool tail(int first) {
     static int bound = 0;
-    const size_t o = (size_t)row * HIDDEN * 2;
-    if (row != bound) {
-        bound = row;
-        if (g_api.execSetInputMem(g_tail.exec, 0, nullptr, g_a.mem, o, HIDDEN * 2) || g_api.execSetInputMem(g_tail.exec, 1, nullptr, g_x[1].mem, o, HIDDEN * 2)) return false;
+    const size_t o = (size_t)first * HIDDEN * 2, n = (size_t)g_rows * HIDDEN * 2;
+    g_row = 0;
+    if (first != bound) {
+        bound = first;
+        if (g_api.execSetInputMem(g_tail.exec, 0, nullptr, g_a.mem, o, n) || g_api.execSetInputMem(g_tail.exec, 1, nullptr, g_x[1].mem, o, n)) return false;
     }
-    if (!net_run(g_tail)) return false;
-    flush(g_hidden.p, HIDDEN);
-    flush(g_logits.p, VOCAB);
-    return true;
+    return net_run(g_tail);
+}
+static void use_row(int r) {
+    g_row = r;
+    flush(g_hidden.p + (size_t)r * HIDDEN, HIDDEN);
+    flush(g_logits.p + (size_t)r * VOCAB, VOCAB);
 }
 
 static void embed(int id, __fp16* d) {
@@ -1046,41 +1073,80 @@ static void embed(int id, __fp16* d) {
     flush(d, HIDDEN);
 }
 
-// One token through the groups, with logits.
-static bool forward_groups(int id) {
-    static int open = 0;  // positions the mask lets through
-    const size_t T = g_ctx + 1;
-    for (int r = 0; r < GQA_REP && open != g_pos; ++r) {
+// The draft model reads BitNet's residuals after three layers (TAPS in tools/draft).
+static std::unique_ptr<Draft> g_draft;
+static std::vector<__fp16> g_feat;  // [position][3][HIDDEN]
+static void tap(int which, const __fp16* x, int pos, int n) {
+    if (!g_draft) return;
+    flush(x, (size_t)n * HIDDEN);
+    for (int i = 0; i < n; ++i) memcpy(&g_feat[((size_t)(pos + i) * 3 + which) * HIDDEN], x + (size_t)i * HIDDEN, HIDDEN * 2);
+}
+
+// Lays the cache out for the window that fits n positions. It only shrinks at the start of an answer.
+static int g_min_tier = 0;  // self test
+static void fit_window(int n, bool shrink = false) {
+    const int want = std::max(g_min_tier, n <= tier_ctx(0) ? 0 : 1);
+    if (want == g_tier || (want < g_tier && g_pos > 0 && !shrink)) return;
+    const size_t from = tier_ctx(g_tier), to = tier_ctx(want);
+    if (g_pos > 0) {
+        const std::function<void(int)> move = [&](int i) {
+            __fp16* p = (i % 2 ? g_v : g_k)[i / 2].p;
+            for (int j = 0; j < NKV; ++j) {
+                const size_t h = to > from ? NKV - 1 - j : j;  // in the order that never overwrites what is still to be moved
+                memmove(p + h * to * HD, p + h * from * HD, (size_t)g_pos * HD * 2);
+                flush(p + h * to * HD, (size_t)g_pos * HD);
+            }
+        };
+        g_pool.run(N_LAYERS_MAX * 2, move);
+    }
+    g_tier = want;
+}
+
+// n <= g_rows tokens through the groups, with logits for each of them.
+static bool forward_groups(const int* ids, int n) {
+    if (g_pos + n > g_ctx) return false;
+    fit_window(g_pos + n);
+    static int opened[TIERS] = {};  // positions the mask lets through
+    int& open = opened[g_tier];
+    Shm& mask = g_mask[g_tier];
+    const size_t T = tier_ctx(g_tier) + g_rows;
+    for (int r = 0; r < GQA_REP * g_rows && open != g_pos; ++r) {
         const int a = std::min(open, g_pos), b = std::max(open, g_pos);
-        std::fill_n(&g_mask.p[r * T + a], b - a, (__fp16)(g_pos > open ? 0.f : -20000.f));
-        flush(&g_mask.p[r * T + a], b - a);
+        std::fill_n(&mask.p[r * T + a], b - a, (__fp16)(g_pos > open ? 0.f : -20000.f));
+        flush(&mask.p[r * T + a], b - a);
     }
     open = g_pos;
-    for (int i = 0; i < HD / 2; ++i) { g_rc.p[i] = g_cos[(size_t)g_pos * (HD / 2) + i]; g_rs.p[i] = g_sin[(size_t)g_pos * (HD / 2) + i]; }
-    flush(g_rc.p, HD / 2);
-    flush(g_rs.p, HD / 2);
-    embed(id, g_x[0].p);
+    for (int b = 0; b < g_rows; ++b) {  // rows beyond n are padding
+        const size_t p = std::min(g_pos + b, g_ctx - 1);
+        for (int i = 0; i < HD / 2; ++i) { g_rc.p[b * HD / 2 + i] = g_cos[p * (HD / 2) + i]; g_rs.p[b * HD / 2 + i] = g_sin[p * (HD / 2) + i]; }
+        embed(b < n ? ids[b] : 0, g_x[0].p + (size_t)b * HIDDEN);
+    }
+    flush(g_rc.p, (size_t)g_rows * HD / 2);
+    flush(g_rs.p, (size_t)g_rows * HD / 2);
     for (int k = 0; k < N_GROUPS; ++k) {
-        if (!net_run(g_grp[k])) return false;
-        flush(g_kv.p, (size_t)GROUP_LAYERS * 2 * KVDIM);
+        if (!net_run(g_grp[g_tier][k])) return false;
+        if (k % 2 || k == N_GROUPS - 1) tap(k / 2, g_x[(k + 1) % 2].p, g_pos, n);  // after layers 11, 23 and 28
+        flush(g_kv.p, (size_t)GROUP_LAYERS * 2 * KVDIM * g_rows);
         for (int i = 0; i < GROUP_LAYERS * 2; ++i)
             for (int h = 0; h < NKV; ++h) {
                 __fp16* d = kv_at(i % 2 ? g_v : g_k, k * GROUP_LAYERS + i / 2, h, g_pos);
-                memcpy(d, &g_kv.p[(size_t)i * KVDIM + h * HD], HD * 2);
-                flush(d, HD);
+                memcpy(d, &g_kv.p[((size_t)i * KVDIM + h * HD) * g_rows], (size_t)n * HD * 2);
+                flush(d, (size_t)n * HD);
             }
     }
-    g_hist.push_back(id);
-    ++g_pos;
+    g_hist.insert(g_hist.end(), ids, ids + n);
+    g_pos += n;
     return tail(0);
 }
 
 // Runs n <= PREFILL tokens through the prompt nets; rows beyond n are padding. tail(row) then gives logits.
 static bool forward_rows(const int* ids, int n) {
     if (g_pos + n > g_ctx) return false;
+    fit_window(g_pos + n);
     for (int b = 0; b < PREFILL; ++b) embed(b < n ? ids[b] : 0, g_x[0].p + (size_t)b * HIDDEN);
     for (int l = 0; l < N_LAYERS_MAX; ++l) {
         if (!net_run(g_pre[l])) return false;
+        if (l == 12 || l == 24 || l == 29) tap(l == 12 ? 0 : l == 24 ? 1 : 2, g_x[l % 2].p, g_pos, n);  // net l ends layer l-1
         flush(g_qkv.p, (size_t)n * QKVN);
         attention(l, g_qkv.p, n, g_pos, g_a.p);
         flush(g_a.p, (size_t)n * HIDDEN);
@@ -1092,8 +1158,9 @@ static bool forward_rows(const int* ids, int n) {
 
 // One token, with logits.
 static bool forward(int id) {
-    if (g_pos + 1 > g_ctx) return false;
-    return g_force_rows ? forward_rows(&id, 1) && tail(0) : forward_groups(id);
+    if (!(g_force_rows ? forward_rows(&id, 1) && tail(0) : forward_groups(&id, 1))) return false;
+    use_row(0);
+    return true;
 }
 
 static std::atomic<bool> g_stop{false}, g_quit{false};
@@ -1106,13 +1173,20 @@ static bool feed(const std::vector<int>& tokens, bool wantLogits, int* reused) {
     g_pos = (int)keep;
     *reused = (int)keep;
     size_t off = keep;
+    if (g_draft) g_draft->truncate((int)keep - 1);  // entry i also holds token i+1
+    fit_window((int)tokens.size() + 256, true);
     while (off < limit) {
+        if (wantLogits && !g_force_rows && (int)(limit - off) < g_rows) break;  // the rest fits into the pass that gives the logits
         if (g_stop.load()) return true;
         int n = (int)std::min<size_t>(PREFILL, limit - off);
         if (!forward_rows(tokens.data() + off, n)) return false;
         off += n;
     }
-    return !wantLogits || g_stop.load() || forward(tokens[limit]);
+    if (!wantLogits || g_stop.load()) return true;
+    if (off == limit) return forward(tokens[limit]);
+    if (!forward_groups(tokens.data() + off, (int)(limit - off) + 1)) return false;
+    use_row((int)(limit - off));
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,7 +1202,7 @@ struct Cand { float p; int id; };
 
 static float exact_logit(int id) {
     const uint16_t* r = (const uint16_t*)(g_embed + (size_t)id * HIDDEN * 2);
-    const __fp16* h = g_hidden.p;
+    const __fp16* h = g_hidden.p + (size_t)g_row * HIDDEN;
     float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
     for (int j = 0; j < HIDDEN; j += 8) {
         uint16x8_t e = vld1q_u16(r + j);
@@ -1141,7 +1215,7 @@ static float exact_logit(int id) {
 
 // The K best tokens by exact logit, sorted.
 static void top_cands(int K, std::vector<Cand>& out) {
-    const __fp16* lg = g_logits.p;
+    const __fp16* lg = g_logits.p + (size_t)g_row * VOCAB;
     // threshold from block maxima: cheap upper part of the distribution without touching all of it twice
     static std::vector<float> bm;
     bm.clear();
@@ -1234,15 +1308,20 @@ static double score(const std::vector<int>& ids, int split, int* agree, const st
     g_stop = false;
     if (!feed(pre, false, &re)) return 1e9;
     std::vector<Cand> c;
-    for (size_t i = split; i + 1 < ids.size(); ++i) {
-        if (!forward(ids[i])) return 1e9;
-        top_cands(96, c);
-        float mx = c[0].p, tgt = exact_logit(ids[i + 1]);
-        double z = 0;
-        for (int v = 0; v < VOCAB; ++v) z += exp((double)g_logits.p[v] - mx);
-        nll += log(z) - (tgt - mx);
-        if (agree && ref) *agree += c[0].id == (*ref)[i];
-        cnt++;
+    for (size_t at = split, n; at + 1 < ids.size(); at += n) {
+        n = g_force_rows ? 1 : std::min<size_t>(g_rows, ids.size() - 1 - at);
+        if (!(g_force_rows ? forward(ids[at]) : forward_groups(&ids[at], (int)n))) return 1e9;
+        for (size_t i = at; i < at + n; ++i) {
+            use_row((int)(i - at));
+            top_cands(96, c);
+            const __fp16* lg = g_logits.p + (size_t)g_row * VOCAB;
+            float mx = c[0].p, tgt = exact_logit(ids[i + 1]);
+            double z = 0;
+            for (int v = 0; v < VOCAB; ++v) z += exp((double)lg[v] - mx);
+            nll += log(z) - (tgt - mx);
+            if (agree && ref) *agree += c[0].id == (*ref)[i];
+            cnt++;
+        }
     }
     return nll / cnt;
 }
@@ -1293,7 +1372,7 @@ static bool load_nets(std::string& err) {
     int i = 0;
     for (const Job& j : jobs) {
         ++i;
-        Net& n = j.M == 1 ? g_tail : (j.M == GROUP ? g_grp : g_pre)[j.idx];
+        Net& n = j.M == 1 ? g_tail : j.M >= GROUP ? g_grp[j.M - GROUP][j.idx] : g_pre[j.idx];
         if (!n.ok() && !net_build(n, j.M, j.idx, err)) return false;
         if (!bind_net(n, j.M, j.idx)) { err = "bind " + net_label(j.M, j.idx); return false; }
         mark(j);
@@ -1309,6 +1388,11 @@ static bool engine_load() {
     if (!make_buffers()) { ev("{\"ev\":\"error\",\"msg\":\"Not enough free memory. Close other large apps and try again.\"}"); return false; }
     init_rope();
     g_pool.start(g_threads - 1);
+    if (g_rows > 1) {
+        g_draft = std::make_unique<Draft>(g_threads);
+        if (g_draft->load(g_draft_path)) g_feat.assign((size_t)g_ctx * 3 * HIDDEN, 0);
+        else { g_draft.reset(); ev("{\"ev\":\"warn\",\"msg\":\"draft model not loaded\"}"); }
+    }
     bool fresh = count_missing() > 0;
     std::string err;
     if (!load_nets(err)) { ev("{\"ev\":\"error\",\"msg\":\"NPU compile failed: %s\"}", err.c_str()); return false; }
@@ -1318,6 +1402,11 @@ static bool engine_load() {
         g_force_rows = true;
         good = self_test(&nll);
         g_force_rows = false;
+    }
+    if (good && fresh) {
+        g_min_tier = 1;
+        good = self_test(&nll);
+        g_min_tier = 0;
     }
     if (!good || !self_test(&nll)) {
         wipe_cache();  // a bad compile must not survive in the cache
@@ -1334,7 +1423,7 @@ static bool engine_load() {
 // ---------------------------------------------------------------------------
 static const int DRAFT = 7;
 // Guesses what follows g_hist + id: if the last 3+ tokens appeared before, the tokens that came next then.
-static void draft(int id, int most, std::vector<int>& out) {
+static int lookup(int id, int most, std::vector<int>& out) {
     out.clear();
     const int n = (int)g_hist.size();
     int best = 2, at = -1;
@@ -1345,6 +1434,34 @@ static void draft(int id, int most, std::vector<int>& out) {
         if (m > best) { best = m; at = e; }
     }
     if (at > 0) for (int i = at + 1; i < n && (int)out.size() < most; ++i) out.push_back(g_hist[i]);
+    return best;
+}
+
+static double g_t_draft = 0;
+// The draft model's guesses for what follows g_hist + id.
+static void guess(int id, int most, std::vector<int>& out) {
+    const double t = now_ms();
+    static std::vector<float> f(3 * HIDDEN), e(HIDDEN);
+    const int n = (int)g_hist.size(), CATCH_UP = 128;  // after a long prompt the newest part is enough
+    auto emb = [&](int tok) {
+        const uint16_t* r = (const uint16_t*)(g_embed + (size_t)tok * HIDDEN * 2);
+        for (int j = 0; j < HIDDEN; j += 4) vst1q_f32(&e[j], vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(r + j), 16)));
+        return e.data();
+    };
+    if (n - g_draft->size() > CATCH_UP) g_draft->restart(n - CATCH_UP);
+    for (int i = g_draft->size(); i < n; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            const __fp16* x = &g_feat[((size_t)i * 3 + k) * HIDDEN];
+            double s = 0;
+            for (int j = 0; j < HIDDEN; ++j) s += (double)x[j] * x[j];
+            const float q = (float)(1 / std::sqrt(s / HIDDEN + 1e-9));
+            for (int j = 0; j < HIDDEN; ++j) f[(size_t)k * HIDDEN + j] = x[j] * q;
+        }
+        g_draft->add(f.data(), emb(i + 1 < n ? g_hist[i + 1] : id));
+    }
+    out.resize(most);
+    out.resize(g_draft->draft(most, -3.5f, emb, out.data(), nullptr));  // below 3 % a guess is not worth its time
+    g_t_draft += now_ms() - t;
 }
 
 static void run_gen(const std::string& line, bool prefillOnly) {
@@ -1369,7 +1486,7 @@ static void run_gen(const std::string& line, bool prefillOnly) {
     const char* reason = nullptr;
     int gen = 0, passes = 0, drafted = 0, hits = 0;
     double tg = now_ms(), tl = tg;
-    g_t_npu = g_t_attn = 0;
+    g_t_npu = g_t_attn = g_t_draft = 0;
     // Reports a token; false ends the answer.
     auto emit = [&](int id) {
         double t = now_ms();
@@ -1388,8 +1505,11 @@ static void run_gen(const std::string& line, bool prefillOnly) {
     float gain = 3.f;  // running mean of tokens won per draft
     while (!reason && emit(id)) {
         ++passes;
-        draft(id, std::min(DRAFT, g_ctx - g_pos - 2), dr);
-        if (dr.size() < 2 || (gain < 1.2f && passes % 16)) {
+        const bool wide = g_rows > 1 && !g_force_rows;  // a pass has room for guesses anyway
+        const int most = std::min(wide ? g_rows - 1 : DRAFT, g_ctx - g_pos - 2);
+        const int match = lookup(id, most, dr);
+        if (wide && g_draft && most > 0 && (match < 8 || (int)dr.size() < most)) guess(id, most, dr);
+        if (!wide && (dr.size() < 2 || (gain < 1.2f && passes % 16))) {
             if (!forward(id)) { reason = "error"; break; }
             id = sample_token(sp, genStart, g_hist.size());
             continue;
@@ -1398,10 +1518,11 @@ static void run_gen(const std::string& line, bool prefillOnly) {
         const size_t base = g_hist.size();
         row.assign(1, id);
         row.insert(row.end(), dr.begin(), dr.end());
-        if (!forward_rows(row.data(), (int)row.size())) { reason = "error"; break; }
+        if (!(wide ? forward_groups(row.data(), (int)row.size()) : forward_rows(row.data(), (int)row.size()))) { reason = "error"; break; }
         size_t k = 0;
         for (;; ++k) {
-            if (!tail((int)k)) { reason = "error"; break; }
+            if (!wide && !tail((int)k)) { reason = "error"; break; }
+            use_row(wide ? (int)k : 0);
             id = sample_token(sp, genStart, base + 1 + k);
             if (k == dr.size() || id != dr[k] || !emit(id)) break;
         }
@@ -1415,8 +1536,8 @@ static void run_gen(const std::string& line, bool prefillOnly) {
     if (reason[0] == 'e' && reason[1] == 'r') { ev("{\"ev\":\"error\",\"msg\":\"NPU compute failed\"}"); g_quit = true; return; }
     double ms = tl - tg;  // gen-1 forward passes happened between the first and the last token
     int fw = std::max(1, gen - 1);
-    ev("{\"ev\":\"done\",\"reason\":\"%s\",\"tokens\":%d,\"decode_ms\":%.1f,\"prefill_ms\":%.1f,\"prompt\":%zu,\"reused\":%d,\"pos\":%d,\"npu\":%.2f,\"attn\":%.2f,\"passes\":%d,\"drafted\":%d,\"hits\":%d}",
-       reason, gen, ms, tPre, tokens.size(), reused, g_pos, g_t_npu / fw, g_t_attn / fw, passes, drafted, hits);
+    ev("{\"ev\":\"done\",\"reason\":\"%s\",\"tokens\":%d,\"decode_ms\":%.1f,\"prefill_ms\":%.1f,\"prompt\":%zu,\"reused\":%d,\"pos\":%d,\"npu\":%.2f,\"attn\":%.2f,\"passes\":%d,\"drafted\":%d,\"hits\":%d,\"draft\":%.2f}",
+       reason, gen, ms, tPre, tokens.size(), reused, g_pos, g_t_npu / fw, g_t_attn / fw, passes, drafted, hits, g_t_draft / fw);
 }
 
 static std::mutex g_mu;
@@ -1493,6 +1614,8 @@ int main(int argc, char** argv) {
         else if (a == "--ctx") g_ctx = std::min(4096, std::max(256, atoi(v)));
         else if (a == "--threads") g_threads = std::min(8, std::max(1, atoi(v)));
         else if (a == "--rows") g_force_rows = atoi(v);
+        else if (a == "--draft") { g_draft_path = v; g_rows = 8; }
+        else if (a == "--nrows") g_rows = std::min(16, std::max(1, atoi(v)));
         else if (a == "--jobs") g_jobs = std::min(8, std::max(1, atoi(v)));
         else if (a == "--worker") worker = v;
         else if (a == "--score") scoreFile = v;  // {"ids":[..],"argmax":[..]} from tools/reference.py

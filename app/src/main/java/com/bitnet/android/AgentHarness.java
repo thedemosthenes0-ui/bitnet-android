@@ -83,6 +83,7 @@ public class AgentHarness {
             {"User", "bitcoin price"}, {"Assistant", "<tool name=\"web_search\">{\"query\": \"bitcoin price today\"}</tool>"},
             {"Tool", "1. Bitcoin price\nhttps://coin.example\nBTC 61,240 USD"}, {"Assistant", "Bitcoin is at about 61,240 US dollars."},
             {"User", "python one-liner to reverse a string s"}, {"Assistant", "```python\ns[::-1]\n```"},
+            {"User", "quiz me on planets"}, {"Assistant", "Which planet is the largest?\nA) Mars\nB) Jupiter\nC) Venus\nD) Earth"},
             {"User", "873*49"}, {"Assistant", "<tool name=\"run_code\">{\"code\": \"print(873*49)\"}</tool>"},
             {"Tool", "42777"}, {"Assistant", "873 × 49 = 42,777"}};
 

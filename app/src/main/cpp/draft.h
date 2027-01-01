@@ -1,6 +1,7 @@
 // Draft model: a small transformer on the CPU that guesses the next tokens, so that one NPU pass can check several at once.
 // Trained by tools/draft, exported by tools/draft/export.py. Weights are 8 bit with one scale per row, activations 8 bit per vector.
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -14,7 +15,7 @@
 #include <arm_neon.h>
 #endif
 
-class Pool {  // workers spin for a short time between the many small products of one draft, then sleep
+class DraftPool {  // workers spin for a short time between the many small products of one draft, then sleep
     std::vector<std::thread> th; std::atomic<int> gen{0}, left{0}; std::atomic<bool> stop{false}; const std::function<void(int, int)>* fn = nullptr;
     void loop(int i) {
         for (int seen = 0;;) {
@@ -26,8 +27,8 @@ class Pool {  // workers spin for a short time between the many small products o
     }
 public:
     const int n;
-    explicit Pool(int n) : n(n) { for (int i = 1; i < n; ++i) th.emplace_back([this, i] { loop(i); }); }
-    ~Pool() { stop = true; gen.fetch_add(1); gen.notify_all(); for (auto& t : th) t.join(); }
+    explicit DraftPool(int n) : n(n) { for (int i = 1; i < n; ++i) th.emplace_back([this, i] { loop(i); }); }
+    ~DraftPool() { stop = true; gen.fetch_add(1); gen.notify_all(); for (auto& t : th) t.join(); }
     void run(const std::function<void(int, int)>& f) {
         fn = &f; left = n - 1; gen.fetch_add(1, std::memory_order_release); gen.notify_all(); f(0, n);
         while (left.load(std::memory_order_acquire)) {}
@@ -47,7 +48,7 @@ private:
     std::vector<float> K, V;      // [layer][pos % RING][NK * HD]
     static constexpr int RING = 512;
     float rc[CAP + MAXK][HD / 2], rs[CAP + MAXK][HD / 2];
-    Pool pool;
+    DraftPool pool;
     int first = 0, end = 0;       // context entries [first, end) are in K, V
     std::vector<float> last;      // normed output for the newest context entry
 
@@ -112,7 +113,7 @@ public:
         fclose(fp); return ok;
     }
     int size() const { return end; }
-    void truncate(int n) { if (n < end) end = n; if (first > end) first = end; }  // the entry after a cut must be added again before draft()
+    void truncate(int n) { n = std::max(n, 0); if (n < end) end = n; if (first > end) first = end; }  // the entry after a cut must be added again before draft()
     void restart(int pos) { first = end = pos; }                                   // context starts at this position (older text was not seen)
     // Context entry for position size(): BitNet's three residuals at token i (each RMS 1), and the embedding of token i+1.
     void add(const float* feat, const float* emb) {

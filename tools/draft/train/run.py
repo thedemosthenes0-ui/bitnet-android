@@ -4,20 +4,26 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import time, json, math, glob, random
 FILES = os.environ.get('KJOB_FILES', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'files')); sys.path.insert(0, FILES)
 import numpy as np, torch, torch.nn.functional as F, torch.distributed as dist, torch.multiprocessing as mp
-HOURS = float(os.environ.get('TRAIN_H', '5')); OUT = os.environ.get('KJOB_OUT', '.'); K = 7; TOK = int(os.environ.get('TOK', '7168')); NP = 768
-CFG = json.loads(os.environ.get('CFG', '[[1024,1],[1280,2]]')); VD = int(os.environ.get('VD', '16384')); LR = 5e-4
+J = json.load(open(FILES + '/job.json')) if os.path.exists(FILES + '/job.json') else {}
+HOURS = J.get('hours', 5); OUT = os.environ.get('KJOB_OUT', '.'); K = 7; TOK = J.get('tok', 7168); NP = 768; CFG = J.get('cfg', [[1024, 1], [1280, 2]]); VD = J.get('vd', 16384); LR = J.get('lr', 5e-4)
+SHARE = J.get('share', .7)  # of the written tokens in a training batch that come from realistic conversations (conv*), the rest is general text (gen*)
 
-def data():
+def read(pat):
+    """(tokens, written by BitNet?, temperature, use case) per conversation."""
     S = []
-    for p in sorted(glob.glob(FILES + '/gen*.npz')):
-        z = np.load(p); off = np.concatenate([[0], np.cumsum(z['lens'])])
-        for i in range(len(z['lens'])):
-            if z['lens'][i] - z['plen'][i] >= 2: S.append((z['toks'][off[i]:off[i + 1]], int(z['plen'][i]), float(z['temp'][i])))
+    for p in sorted(glob.glob(FILES + '/' + pat)):
+        z = np.load(p); o = 0
+        for i, L in enumerate(z['lens']):
+            t = z['toks'][o:o + L].astype(np.int64)
+            if 'mask' in z: m = z['mask'][o:o + L].astype(bool)
+            else: m = np.zeros(L, bool); m[z['plen'][i]:] = True
+            o += L
+            if m.sum() > 1: S.append((t, m, float(z['temp'][i]), str(z['cat'][i]) if 'cat' in z else 'general'))
     return S
 
 def batch(c, dev):
-    T = max(len(t) for t, _, _ in c); ids = torch.zeros(len(c), T, dtype=torch.long); pad = torch.zeros(len(c), T, dtype=torch.bool); res = pad.clone()
-    for i, (t, p, _) in enumerate(c): ids[i, :len(t)] = torch.from_numpy(t.astype(np.int64)); pad[i, :len(t)] = True; res[i, p:len(t)] = True
+    T = max(len(x[0]) for x in c); ids = torch.zeros(len(c), T, dtype=torch.long); pad = torch.zeros(len(c), T, dtype=torch.bool); res = pad.clone()
+    for i, (t, m, *_) in enumerate(c): ids[i, :len(t)] = torch.from_numpy(t); pad[i, :len(t)] = True; res[i, :len(t)] = torch.from_numpy(m)
     return ids.to(dev), pad.to(dev), res.to(dev)
 
 def teacher(tm, ids, pad):
@@ -25,40 +31,51 @@ def teacher(tm, ids, pad):
     B, T = ids.shape; dev = ids.device; m = torch.ones(T, T, dtype=torch.bool, device=dev).tril()[None, None].expand(B, 1, T, T)
     with torch.no_grad(): return tm.forward(ids, torch.arange(T, device=dev)[None].expand(B, T), m, taps=TAPS)
 
-def evaluate(tm, mods, vocab, inv, hold, dev):
-    """Tokens per pass when writing greedily: walk through each answer, K drafts per pass."""
-    out = []
-    for name, sel in (('greedy', [h for h in hold if h[2] == 0]), ('sampled', [h for h in hold if h[2] > 0])):
-        st = [[[0, 0] for _ in range(K + 1)] for _ in mods]
-        for a in range(0, len(sel), 12):
-            ids, pad, res = batch(sel[a:a + 12], dev); B, T = ids.shape; h, taps = teacher(tm, ids, pad)
-            emb = F.embedding(F.pad(ids[:, 1:], (0, K + 1)), tm.E)
-            for mi, m in enumerate(mods):
-                with torch.no_grad(), torch.autocast(dev.split(':')[0], dtype=torch.float16, enabled=dev != 'cpu'): outs = m.unroll(taps, emb, K, pad)
-                ok = []
-                for j, o in enumerate(outs):
-                    pr = vocab[m.head(o.to(m.head.weight.dtype)).argmax(-1)]; ok.append(pr == F.pad(ids, (0, K + 2))[:, j + 2:j + 2 + T])
-                acc = torch.stack(ok, -1).long().cumprod(-1).cumsum(-1).cpu().numpy(); L = pad.sum(1).tolist(); R = res.long().argmax(1).tolist()
-                for b in range(B):
-                    for k in range(1, K + 1):
-                        i = R[b] - 1  # token i+1 is known
-                        while i + 2 < L[b]: n = 1 + int(acc[b, i, k - 1]); st[mi][k][0] += min(n, L[b] - 2 - i); st[mi][k][1] += 1; i += n
-        out.append((name, [' '.join(f'{x / max(1, y):.2f}' for x, y in s[1:]) for s in st]))
-    return out
+def evaluate(tm, mods, vocab, hold, dev):
+    """Tokens per pass for every use case: walks through each answer from pass to pass with k drafts."""
+    st = [{} for _ in mods]; hold = sorted(hold, key=lambda x: len(x[0]))
+    while hold:
+        c = [hold.pop(0)]
+        while hold and len(hold[0][0]) * (len(c) + 1) <= 9000: c.append(hold.pop(0))
+        ids, pad, _ = batch(c, dev); B, T = ids.shape; h, taps = teacher(tm, ids, pad); emb = F.embedding(F.pad(ids[:, 1:], (0, K + 1)), tm.E); del h
+        for mi, m in enumerate(mods):
+            with torch.no_grad(), torch.autocast(dev.split(':')[0], dtype=torch.float16, enabled=dev != 'cpu'): outs = m.unroll(taps, emb, K, pad)
+            ok = [vocab[m.head(o.to(m.head.weight.dtype)).argmax(-1)] == F.pad(ids, (0, K + 2), value=-1)[:, j + 2:j + 2 + T] for j, o in enumerate(outs)]; acc = torch.stack(ok, -1).long().cumprod(-1).cumsum(-1).cpu().numpy(); del outs
+            for b, (t, w, tmp, cat) in enumerate(c):
+                for s0, e0 in zip(np.flatnonzero(w & ~np.concatenate([[False], w[:-1]])), np.flatnonzero(w & ~np.concatenate([w[1:], [False]]))):
+                    for k in (1, 2, 3, 4, 5, 7):
+                        i = s0 - 1; n = z = 0  # token i+1 is known
+                        while i + 2 <= e0: a = 1 + int(acc[b, i, k - 1]); n += max(1, min(a, e0 - 1 - i)); z += 1; i += a
+                        for key in ('ALL', cat, f't{tmp:.1f}'): q = st[mi].setdefault(key, {}).setdefault(k, [0, 0]); q[0] += n; q[1] += z
+    return ['; '.join(f'{c} ' + ' '.join(f'{v[0] / max(1, v[1]):.2f}' for _, v in sorted(x.items())) for c, x in sorted(q.items())) for q in st]
 
 def work(rank, n, path):
     from bitnet import BitNet
     from draft import Draft
+    if os.environ.get('LAY'): import draft; BitNet.L = int(os.environ['LAY']); draft.TAPS = (0, 1, 2)  # quick test
     cuda = torch.cuda.is_available(); dev = f'cuda:{rank}' if cuda else 'cpu'; torch.manual_seed(1)
     dist.init_process_group('nccl' if cuda else 'gloo', init_method='tcp://127.0.0.1:29511', rank=rank, world_size=n)
-    S = data(); random.Random(3).shuffle(S); NH = min(240, len(S) // 10); hold, S = S[:NH], S[NH:]
-    cnt = np.zeros(128256, np.int64)
-    for t, p, _ in S: np.add.at(cnt, t[p:], 1)
-    order = np.argsort(-cnt, kind='stable'); vocab = np.sort(order[:VD]); c = np.cumsum(cnt[order]) / cnt.sum()
-    if rank == 0: print('sequences', len(S), 'answer tokens %.2fM' % (cnt.sum() / 1e6), 'vocab coverage', {v: round(float(c[v - 1]), 4) for v in (4096, 8192, 16384, 24576, 32768)}, flush=True)
-    vocab = torch.from_numpy(vocab).to(dev); inv = torch.full((128256,), -1, device=dev); inv[vocab] = torch.arange(len(vocab), device=dev)
+    conv, gen, hold = read('conv*.npz'), read('gen*.npz'), read('exam*.npz'); rnd0 = random.Random(3); rnd0.shuffle(conv); rnd0.shuffle(gen); rnd0.shuffle(hold)
+    if not hold: q = conv or gen; hold = q[:200]; del q[:200]
+    hold = hold[:J.get('exam', 1200)] + gen[:60]; gen = gen[60:]; cc, cg = np.zeros(128256), np.zeros(128256)
+    for c, q in ((cc, conv), (cg, gen)):
+        for t, m, *_ in q: np.add.at(c, t[m], 1)
+    sh = SHARE if conv and gen else 1. if conv else 0.; cnt = sh * cc / max(1, cc.sum()) + (1 - sh) * cg / max(1, cg.sum())
+    # draw from both piles so that the share of written tokens is as set, whatever their sizes
+    mean = lambda q: sum(m.sum() for _, m, *_ in q) / max(1, len(q)); pc = sh / max(1, mean(conv)); pg = (1 - sh) / max(1, mean(gen)); pc /= pc + pg
+    order = np.argsort(-cnt, kind='stable'); vocab = np.sort(order[:VD]); c = np.cumsum(cnt[order]) / cnt.sum(); ex = np.concatenate([t[m] for t, m, *_ in hold])
+    if rank == 0: print('conversations', len(conv), '%.2fM written tokens; general' % (cc.sum() / 1e6), len(gen), '%.2fM; exam' % (cg.sum() / 1e6), len(hold), len(ex), 'tokens, vocab covers', round(float(np.isin(ex, vocab).mean()), 4), 'sizes', {v: round(float(c[v - 1]), 4) for v in (4096, 8192, 16384, 24576, 32768)}, flush=True)
+    vocab = torch.from_numpy(vocab).to(dev)
     tm = BitNet(path, dev); Es = tm.E[vocab]
     mods = [Draft(d, l, vocab.cpu(), tm.E.cpu()).to(dev) for d, l in CFG]; ps = [p for m in mods for p in m.parameters()]
+    for m in mods:  # go on from earlier weights
+        w = f"{FILES}/draft_d{m.cfg['d']}_l{m.cfg['layers']}.safetensors"
+        if os.path.exists(w):
+            from safetensors.torch import load_file
+            w = load_file(w); ov = w.pop('vocab').long(); hw = w.pop('head.weight').float(); m.load_state_dict({k: v.float() for k, v in w.items()}, strict=False)
+            pos = torch.full((128256,), -1); pos[ov] = torch.arange(len(ov)); pos = pos[vocab.cpu()]; keep = pos >= 0
+            with torch.no_grad(): m.head.weight[keep.to(dev)] = hw[pos[keep]].to(dev)
+            if rank == 0: print('continuing', m.cfg, 'head rows kept', int(keep.sum()), flush=True)
     ema = [[p.detach().clone() for p in m.parameters()] for m in mods]
     opt = torch.optim.AdamW(ps, lr=LR, betas=(.9, .95), weight_decay=.01, fused=cuda); sc = torch.amp.GradScaler(enabled=cuda, init_scale=1024.)
     rnd = random.Random(100 + rank); t0 = time.time(); step = 0; log = [0.] * len(mods); best = 0
@@ -67,25 +84,31 @@ def work(rank, n, path):
         for m, e in zip(mods, ema):
             d = {k: v.half().cpu().contiguous() for k, v in zip([k for k, _ in m.named_parameters()], e)}; d['vocab'] = vocab.int().cpu()
             save_file(d, f"{OUT}/draft_d{m.cfg['d']}_l{m.cfg['layers']}.safetensors")
+    piles = [[conv[rank::n], []], [gen[rank::n], []]]
     def batches():
         while True:
-            o = S[rank::n]; rnd.shuffle(o)
-            for a in range(0, len(o), 2000):
-                c = sorted(o[a:a + 2000], key=lambda x: len(x[0])); g = []; cur = []
-                for x in c:
-                    if cur and len(x[0]) * (len(cur) + 1) > TOK: g.append(cur); cur = []
-                    cur.append(x)
-                rnd.shuffle(g); yield from g
+            for q in piles:
+                if not q[1]: q[1] = list(q[0]); rnd.shuffle(q[1])
+            o = []
+            while len(o) < 2000:
+                q = piles[0 if rnd.random() < pc else 1]
+                if not q[1]: q[1] = list(q[0]); rnd.shuffle(q[1])
+                o.append(q[1].pop())
+            c = sorted(o, key=lambda x: len(x[0])); g = []; cur = []
+            for x in c:
+                if cur and len(x[0]) * (len(cur) + 1) > TOK: g.append(cur); cur = []
+                cur.append(x)
+            rnd.shuffle(g); yield from g
     it = batches(); next_eval = 0.
     while True:
         fr = (time.time() - t0) / (HOURS * 3600); t = torch.tensor([fr], device=dev); dist.broadcast(t, 0); fr = t.item()
         if fr >= next_eval or fr >= 1:
-            next_eval = fr + .04
+            next_eval = fr + J.get('every', .05)
             if rank == 0:
                 keep = [[p.detach().clone() for p in m.parameters()] for m in mods]
                 with torch.no_grad():
                     for m, e in zip(mods, ema): [p.copy_(x) for p, x in zip(m.parameters(), e)]
-                for nm, r in evaluate(tm, mods, vocab, inv, hold, dev): print(f'EVAL {fr:.2f} step {step} {nm} tokens/pass for k=1..{K}: ' + ' | '.join(f'd{d} l{l}: {x}' for (d, l), x in zip(CFG, r)), flush=True)
+                for (d, l), x in zip(CFG, evaluate(tm, mods, vocab, list(hold), dev)): print(f'EVAL {fr:.2f} step {step} d{d} l{l} k=1,2,3,4,5,7: ' + x, flush=True)
                 with torch.no_grad():
                     for m, e in zip(mods, keep): [p.copy_(x) for p, x in zip(m.parameters(), e)]
                 save('x')
