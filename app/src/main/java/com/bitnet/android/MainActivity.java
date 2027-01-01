@@ -84,6 +84,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
     private final ArrayDeque<Long> tokTimes = new ArrayDeque<>();
     private String lastRateText = "";
     private String lastPerf = "";
+    private String lastPrefill = "";
     private long turnStartMs = 0;
     private long ttftMs = -1;
 
@@ -797,7 +798,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
                 int steps = rounds + 1;
                 String dbg = harness != null ? " · " + harness.debugPromptInfo() : "";
                 String pf = lastPerf.isEmpty() ? "" : " · " + lastPerf;
-                String tt = ttftMs >= 0 ? " · ttft=" + ttftMs + "ms" : "";
+                String tt = (ttftMs >= 0 ? " · ttft=" + ttftMs + "ms" : "") + lastPrefill;
                 tvFooter.setText(tokens + " tokens · " + lastRateText + " · " + steps + (steps == 1 ? " step" : " steps") + tt + dbg + pf);
             }
             scrollToBottom();
@@ -1166,7 +1167,9 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
         } else if ("loaded".equals(ev)) {
             ui.post(() -> onEngineLoaded(o));
         } else if ("prefill".equals(ev)) {
+            final String pf = " prefill=" + o.optString("ms") + "ms/" + o.optInt("tokens") + "t";
             ui.post(() -> {
+                lastPrefill = pf;
                 if (harness != null && harness.isBusy()) tvRate.setText("reading…");
             });
         }

@@ -696,7 +696,7 @@ static int g_batch = 16;
 static int g_ctx = 2048;
 static int g_loaded = 0;
 
-static std::vector<uint16_t> g_kcache, g_vcache; // [layers][ctx][KVDIM]
+static std::vector<float> g_kcache, g_vcache; // [layers][ctx][KVDIM] fp32, no per-token conversion
 static int g_pos = 0;
 
 // verify (CPU reference) weights
@@ -964,10 +964,29 @@ static bool engine_load() {
 // Math kernels
 // ---------------------------------------------------------------------------
 static void rmsnorm(const float* x, const float* w, float* y, int n) {
-    float ss = 0.f;
-    for (int i = 0; i < n; ++i) ss += x[i] * x[i];
+    float32x4_t s0 = vdupq_n_f32(0.f), s1 = vdupq_n_f32(0.f);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        float32x4_t a = vld1q_f32(x + i);
+        float32x4_t b = vld1q_f32(x + i + 4);
+        s0 = vmlaq_f32(s0, a, a);
+        s1 = vmlaq_f32(s1, b, b);
+    }
+    for (; i + 3 < n; i += 4) {
+        float32x4_t a = vld1q_f32(x + i);
+        s0 = vmlaq_f32(s0, a, a);
+    }
+    float ss = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; i < n; ++i) ss += x[i] * x[i];
     float inv = 1.0f / sqrtf(ss / (float)n + RMS_EPS);
-    for (int i = 0; i < n; ++i) y[i] = x[i] * inv * w[i];
+    float32x4_t vi = vdupq_n_f32(inv);
+    i = 0;
+    for (; i + 3 < n; i += 4) {
+        float32x4_t v = vld1q_f32(x + i);
+        float32x4_t ww = vld1q_f32(w + i);
+        vst1q_f32(y + i, vmulq_f32(vmulq_f32(v, vi), ww));
+    }
+    for (; i < n; ++i) y[i] = x[i] * inv * w[i];
 }
 
 static float g_inv_freq[HD / 2];
@@ -976,13 +995,31 @@ static void init_rope() {
         g_inv_freq[d] = 1.0f / powf(ROPE_THETA, (float)(2 * d) / (float)HD);
     }
 }
-static void rope_apply(float* x, int pos) {
+// RoPE cos/sin table per position, computed once and shared by all layers/heads.
+static std::vector<float> g_rope_cos, g_rope_sin;
+static std::vector<uint8_t> g_rope_ready;
+static void rope_ensure(int pos) {
+    if (pos < 0 || pos >= (int)g_rope_ready.size()) return;
+    if (g_rope_ready[pos]) return;
+    float* c = g_rope_cos.data() + (size_t)pos * (HD / 2);
+    float* s = g_rope_sin.data() + (size_t)pos * (HD / 2);
     for (int d = 0; d < HD / 2; ++d) {
         float ang = (float)pos * g_inv_freq[d];
-        float c = cosf(ang), s = sinf(ang);
+        c[d] = cosf(ang);
+        s[d] = sinf(ang);
+    }
+    g_rope_ready[pos] = 1;
+}
+static void rope_apply(float* x, int pos) {
+    rope_ensure(pos);
+    if (pos < 0 || pos >= (int)g_rope_ready.size()) return;
+    const float* c = g_rope_cos.data() + (size_t)pos * (HD / 2);
+    const float* s = g_rope_sin.data() + (size_t)pos * (HD / 2);
+    for (int d = 0; d < HD / 2; ++d) {
         float x1 = x[d], x2 = x[d + HD / 2];
-        x[d] = x1 * c - x2 * s;
-        x[d + HD / 2] = x2 * c + x1 * s;
+        float cv = c[d], sv = s[d];
+        x[d] = x1 * cv - x2 * sv;
+        x[d + HD / 2] = x2 * cv + x1 * sv;
     }
 }
 
@@ -1006,7 +1043,47 @@ static void quant_act_row(const float* src, int K, float* dst) {
     }
 }
 
-static std::vector<float> g_actbuf;
+// NEON: absmax -> int8 round/clamp -> back to float -> fp16, fused in one pass.
+static void quant_act_row_f16(const float* src, int K, uint16_t* dst) {
+    float32x4_t vmx = vdupq_n_f32(0.f);
+    int k = 0;
+    for (; k + 3 < K; k += 4) vmx = vmaxq_f32(vmx, vabsq_f32(vld1q_f32(src + k)));
+    float mx = vmaxvq_f32(vmx);
+    for (; k < K; ++k) { float a = fabsf(src[k]); if (a > mx) mx = a; }
+    float qs = mx > 1e-5f ? 127.0f / mx : 127000.0f;
+    float inv = 1.0f / qs;
+    float32x4_t vqs = vdupq_n_f32(qs), vinv = vdupq_n_f32(inv);
+    float32x4_t vlo = vdupq_n_f32(-128.f), vhi = vdupq_n_f32(127.f);
+    k = 0;
+    for (; k + 3 < K; k += 4) {
+        float32x4_t v = vmulq_f32(vld1q_f32(src + k), vqs);
+        v = vrndnq_f32(v);
+        v = vminq_f32(vmaxq_f32(v, vlo), vhi);
+        v = vmulq_f32(v, vinv);
+        vst1_u16(dst + k, vreinterpret_u16_f16(vcvt_f16_f32(v)));
+    }
+    for (; k < K; ++k) {
+        int q = (int)lroundf(src[k] * qs);
+        if (q > 127) q = 127; else if (q < -128) q = -128;
+        dst[k] = f2h((float)q * inv);
+    }
+}
+
+static void f32_to_f16_row(const float* src, int n, uint16_t* dst) {
+    int i = 0;
+    for (; i + 3 < n; i += 4) vst1_u16(dst + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
+    for (; i < n; ++i) dst[i] = f2h(src[i]);
+}
+
+static void f16_to_f32_row(const uint16_t* src, int n, float* dst) {
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        float16x8_t h = vld1q_f16((const __fp16*)(src + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(h)));
+        vst1q_f32(dst + i + 4, vcvt_f32_f16(vget_high_f16(h)));
+    }
+    for (; i < n; ++i) dst[i] = h2f(src[i]);
+}
 
 struct NpuBackend : Backend {
     bool fc(int layer, int which, const float* in, int B, float* out) override {
@@ -1014,13 +1091,8 @@ struct NpuBackend : Backend {
         if (!f.valid()) return false;
         NpuNet& n = f.net;
         const int K = f.K, N = f.N;
-        if ((int)g_actbuf.size() < K) g_actbuf.resize(K);
         double tp = now_ms();
-        for (int b = 0; b < B; ++b) {
-            quant_act_row(in + (size_t)b * K, K, g_actbuf.data());
-            uint16_t* dst = n.in.data() + (size_t)b * K;
-            for (int k = 0; k < K; ++k) dst[k] = f2h(g_actbuf[k]);
-        }
+        for (int b = 0; b < B; ++b) quant_act_row_f16(in + (size_t)b * K, K, n.in.data() + (size_t)b * K);
         // zero pad rows
         if (B < n.M) {
             size_t zs = (size_t)B * K;
@@ -1033,9 +1105,7 @@ struct NpuBackend : Backend {
         // copy logical columns only (n.N may be padded larger than N)
         double tq = now_ms();
         for (int b = 0; b < B; ++b) {
-            const uint16_t* src = n.out.data() + (size_t)b * n.N;
-            float* dst = out + (size_t)b * N;
-            for (int j = 0; j < N; ++j) dst[j] = h2f(src[j]);
+            f16_to_f32_row(n.out.data() + (size_t)b * n.N, N, out + (size_t)b * N);
         }
         g_p_post += now_ms() - tq;
         return true;
@@ -1099,6 +1169,19 @@ static inline float dot_f32(const float* a, const float* b, int n) {
     for (; i < n; ++i) r += a[i] * b[i];
     return r;
 }
+
+static inline float dot_f32_s(const float* a, const float* b, int n, int stride) {
+    float32x4_t s0 = vdupq_n_f32(0.f), s1 = vdupq_n_f32(0.f);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        s0 = vmlaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + (size_t)i * stride));
+        s1 = vmlaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + (size_t)(i + 4) * stride));
+    }
+    for (; i + 3 < n; i += 4) s0 = vmlaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + (size_t)i * stride));
+    float r = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; i < n; ++i) r += a[i] * b[(size_t)i * stride];
+    return r;
+}
 static Work g_work;
 
 static void work_init(int B) {
@@ -1114,6 +1197,9 @@ static void work_init(int B) {
     g_work.logits.resize(VOCAB);
     g_work.kbuf.resize((size_t)g_ctx * HD);
     g_work.vbuf.resize((size_t)g_ctx * HD);
+    g_rope_cos.assign((size_t)g_ctx * (HD / 2), 0.f);
+    g_rope_sin.assign((size_t)g_ctx * (HD / 2), 0.f);
+    g_rope_ready.assign((size_t)g_ctx, 0);
 }
 
 static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
@@ -1127,10 +1213,10 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
     for (int b = 0; b < B; ++b) rmsnorm(x + (size_t)b * HIDDEN, ln.in_norm.data(), h + (size_t)b * HIDDEN, HIDDEN);
     // qkv
     if (!bk.fc(l, 0, h, B, w.qkv.data())) return false;
-    // rope + kv store (only valid rows)
+    // rope + kv store (only valid rows); KV cache is fp32
     double tatt = now_ms();
-    uint16_t* kc = g_kcache.data() + (size_t)l * g_ctx * KVDIM;
-    uint16_t* vc = g_vcache.data() + (size_t)l * g_ctx * KVDIM;
+    float* kc = g_kcache.data() + (size_t)l * g_ctx * KVDIM;
+    float* vc = g_vcache.data() + (size_t)l * g_ctx * KVDIM;
     for (int b = 0; b < validB; ++b) {
         int pos = pos0 + b;
         float* row = w.qkv.data() + (size_t)b * QKVN;
@@ -1138,35 +1224,24 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
         float* k = row + HIDDEN;
         for (int kv = 0; kv < NKV; ++kv) rope_apply(k + kv * HD, pos);
         float* v = row + HIDDEN + KVDIM;
-        uint16_t* kdst = kc + (size_t)pos * KVDIM;
-        uint16_t* vdst = vc + (size_t)pos * KVDIM;
-        for (int i = 0; i < KVDIM; ++i) kdst[i] = f2h(k[i]);
-        for (int i = 0; i < KVDIM; ++i) vdst[i] = f2h(v[i]);
+        memcpy(kc + (size_t)pos * KVDIM, k, KVDIM * sizeof(float));
+        memcpy(vc + (size_t)pos * KVDIM, v, KVDIM * sizeof(float));
     }
-    // attention (NEON: convert each kv-head K/V tile to float once, vector dot/accum)
+    // attention on fp32 KV cache (NEON dot / weighted accumulation)
     for (int b = 0; b < validB; ++b) {
         int pos = pos0 + b;
         int len = pos + 1;
         const float* row = w.qkv.data() + (size_t)b * QKVN;
         float* aout = w.attn.data() + (size_t)b * HIDDEN;
-        float* kf = w.kbuf.data();
-        float* vf = w.vbuf.data();
         float* sc = w.scores.data();
         for (int kvh = 0; kvh < NKV; ++kvh) {
             const int kvo = kvh * HD;
-            for (int t = 0; t < len; ++t) {
-                const __fp16* kt = (const __fp16*)(kc + (size_t)t * KVDIM + kvo);
-                const __fp16* vt = (const __fp16*)(vc + (size_t)t * KVDIM + kvo);
-                float* kd = kf + (size_t)t * HD;
-                float* vd = vf + (size_t)t * HD;
-                for (int d = 0; d < HD; ++d) { kd[d] = (float)kt[d]; vd[d] = (float)vt[d]; }
-            }
             for (int r = 0; r < GQA_REP; ++r) {
                 int hd = kvh * GQA_REP + r;
                 const float* q = row + hd * HD;
                 float maxs = -1e30f;
                 for (int t = 0; t < len; ++t) {
-                    float dot = dot_f32(q, kf + (size_t)t * HD, HD) * ATTN_SCALE;
+                    float dot = dot_f32_s(q, kc + (size_t)t * KVDIM + kvo, HD, KVDIM) * ATTN_SCALE;
                     sc[t] = dot;
                     if (dot > maxs) maxs = dot;
                 }
@@ -1181,7 +1256,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
                 memset(o, 0, HD * sizeof(float));
                 for (int t = 0; t < len; ++t) {
                     float wt = sc[t] * inv;
-                    const float* vt = vf + (size_t)t * HD;
+                    const float* vt = vc + (size_t)t * KVDIM + kvo;
                     float32x4_t wv = vdupq_n_f32(wt);
                     for (int d = 0; d < HD; d += 4) {
                         float32x4_t oo = vld1q_f32(o + d);
@@ -1254,10 +1329,10 @@ static bool forward_chunk(int ntok, const int* tokenIds, int pos0, float* logits
     {
         float tmp[HIDDEN];
         rmsnorm(w.x.data() + (size_t)last * HIDDEN, g_final_norm.data(), tmp, HIDDEN);
-        for (int j = 0; j < HIDDEN; ++j) g_lmhead.in[j] = f2h(tmp[j]);
+        f32_to_f16_row(tmp, HIDDEN, g_lmhead.in.data());
     }
     if (!net_run(g_lmhead)) return false;
-    for (int v = 0; v < VOCAB; ++v) logitsOut[v] = h2f(g_lmhead.out[v]);
+    f16_to_f32_row(g_lmhead.out.data(), VOCAB, logitsOut);
     g_p_lm += now_ms() - tlm;
     return true;
 }

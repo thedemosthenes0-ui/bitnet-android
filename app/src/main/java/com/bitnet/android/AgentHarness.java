@@ -28,19 +28,14 @@ public class AgentHarness {
     }
 
     public static final String SYSTEM_PROMPT =
-            "You are BitNet, an offline AI assistant running locally on the MediaTek NPU of this phone. " +
-            "You think before you answer: put your private step-by-step reasoning inside <reasoning>...</reasoning> tags, " +
-            "then write the answer the user sees.\n\n" +
-            "You have three tools:\n" +
-            "1. web_search - search the web. Format: <tool name=\"web_search\">{\"query\": \"search words\"}</tool>\n" +
-            "2. web_fetch - read a web page. Format: <tool name=\"web_fetch\">{\"url\": \"https://...\"}</tool>\n" +
-            "3. run_code - run JavaScript and get printed output. Format: <tool name=\"run_code\">{\"code\": \"print(2+2)\"}</tool>\n\n" +
-            "Rules:\n" +
-            "- Write a tool call exactly in that XML-like format with JSON arguments inside.\n" +
-            "- A tool call is the end of your turn: write </tool> and nothing after it. Never invent or write tool results.\n" +
-            "- After the tag, the system runs the tool and sends you a line starting with Tool: containing the result. Then continue your reasoning and answer.\n" +
-            "- Use web_search for current facts, news, prices, people, or anything you are unsure about. Use web_fetch to read a result. Use run_code for arithmetic or data work.\n" +
-            "- Keep final answers concise, accurate and plain text. If a tool fails, say so or try another way.";
+            "You are BitNet, offline on this phone's MediaTek NPU. " +
+            "Think privately in <reasoning>...</reasoning>, then give the answer.\n" +
+            "Tools with JSON args: <tool name=\"web_search\">{\"query\":\"...\"}</tool> " +
+            "<tool name=\"web_fetch\">{\"url\":\"https://...\"}</tool> " +
+            "<tool name=\"run_code\">{\"code\":\"print(2+2)\"}</tool>\n" +
+            "Use web_search for current facts, web_fetch to read a page, run_code for math or data. " +
+            "When you need a tool, end your turn with one tool call; the system replies with Tool: and you continue. " +
+            "Never invent tool results. Otherwise answer concisely in plain text.";
 
     private static final int CTX = 2048;
     private static final int MAX_NEW = 340;
@@ -282,10 +277,23 @@ public class AgentHarness {
             if (t.startsWith("<") && t.length() < 11 && "<reasoning>".startsWith(t)) curAnswer = "";
         }
         int ti = curAnswer.indexOf("<tool");
+        int tc = curAnswer.indexOf("</tool");
+        if (ti < 0 || (tc >= 0 && tc < ti)) ti = tc;
         if (ti >= 0) curAnswer = curAnswer.substring(0, ti);
+        curAnswer = hidePartialToolTail(curAnswer);
         String fullR = reasoningAcc.isEmpty() ? curReasoning : (curReasoning.isEmpty() ? reasoningAcc : reasoningAcc + "\n" + curReasoning);
         String fullA = answerAcc + curAnswer;
         return new String[]{fullR, fullA, closed ? "1" : "0"};
+    }
+
+    private static String hidePartialToolTail(String s) {
+        for (String tag : new String[]{"</tool>", "<tool"}) {
+            int max = Math.min(tag.length() - 1, s.length());
+            for (int n = max; n >= 1; n--) {
+                if (tag.startsWith(s.substring(s.length() - n))) return s.substring(0, s.length() - n);
+            }
+        }
+        return s;
     }
 
     private void parseStream() {
@@ -379,7 +387,7 @@ public class AgentHarness {
             freezeRound();
             convTokens.addAll(acceptedGen);
             if (convTokens.isEmpty() || convTokens.get(convTokens.size() - 1) != Tokenizer.EOT) convTokens.add(Tokenizer.EOT);
-            transcript.add("Assistant: " + rawThisRound.trim() + "<|eot_id|>");
+            transcript.add("Assistant: " + rawThisRound.replace("</tool>", "").trim() + "<|eot_id|>");
             busy = false;
             stopRequested = false;
             double avg = totalDecodeMs > 0 ? totalGenTokens * 1000.0 / totalDecodeMs : 0;
