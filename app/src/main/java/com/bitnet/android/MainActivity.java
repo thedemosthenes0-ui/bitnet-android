@@ -84,6 +84,8 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
     private final ArrayDeque<Long> tokTimes = new ArrayDeque<>();
     private String lastRateText = "";
     private String lastPerf = "";
+    private long turnStartMs = 0;
+    private long ttftMs = -1;
 
     // sites panel
     private LinearLayout sitesList;
@@ -594,6 +596,8 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
         setSendMode(true);
         tokTimes.clear();
         tvRate.setText("");
+        turnStartMs = SystemClock.uptimeMillis();
+        ttftMs = -1;
         harness.sendUser(text);
         InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
@@ -768,6 +772,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
     @Override public void onTok(int n, double dtMs) {
         ui.post(() -> {
             long now = SystemClock.uptimeMillis();
+            if (ttftMs < 0 && turnStartMs > 0) ttftMs = now - turnStartMs;
             tokTimes.addLast(now);
             while (tokTimes.size() > 24) tokTimes.removeFirst();
             double rate = 0;
@@ -792,7 +797,8 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
                 int steps = rounds + 1;
                 String dbg = harness != null ? " · " + harness.debugPromptInfo() : "";
                 String pf = lastPerf.isEmpty() ? "" : " · " + lastPerf;
-                tvFooter.setText(tokens + " tokens · " + lastRateText + " · " + steps + (steps == 1 ? " step" : " steps") + dbg + pf);
+                String tt = ttftMs >= 0 ? " · ttft=" + ttftMs + "ms" : "";
+                tvFooter.setText(tokens + " tokens · " + lastRateText + " · " + steps + (steps == 1 ? " step" : " steps") + tt + dbg + pf);
             }
             scrollToBottom();
         });
@@ -1089,7 +1095,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             args.add("--ctx");
             args.add("2048");
             args.add("--batch");
-            args.add("1");
+            args.add("8");
             args.add("--verify");
             engine.start(this, args.toArray(new String[0]));
         } catch (Throwable e) {
@@ -1114,7 +1120,8 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
         if ("perf".equals(ev)) {
             lastPerf = "io=" + o.optString("io") + " comp=" + o.optString("comp") + " lm=" + o.optString("lm")
                     + " fwd=" + o.optString("fwd") + " attn=" + o.optString("attn") + " prep=" + o.optString("prep")
-                    + " post=" + o.optString("post") + " calls=" + o.optInt("calls");
+                    + " post=" + o.optString("post") + " qkv=" + o.optString("qkv") + " o=" + o.optString("oproj")
+                    + " gu=" + o.optString("gu") + " dn=" + o.optString("dn") + " calls=" + o.optInt("calls");
             return;
         }
         if ("tok".equals(ev) || "done".equals(ev)) {
@@ -1136,7 +1143,9 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
         } else if ("cache".equals(ev)) {
             final String line = "CACHE restored=" + o.optInt("restored") + " compiled=" + o.optInt("compiled")
                     + " store_ok=" + o.optInt("store_ok") + " store_fail=" + o.optInt("store_fail")
-                    + " restore_fail=" + o.optInt("restore_fail") + " cc_rc=" + o.optInt("cc_rc", -99) + " err=" + o.optString("err", "")
+                    + " restore_fail=" + o.optInt("restore_fail") + " cc_rc=" + o.optInt("cc_rc", -99)
+                    + " opt_rc=" + o.optInt("opt_rc", -99) + " pref_rc=" + o.optInt("pref_rc", -99)
+                    + " prio_rc=" + o.optInt("prio_rc", -99) + " boost_rc=" + o.optInt("boost_rc", -99) + " err=" + o.optString("err", "")
                     + " rss=" + o.optLong("rss") + " hwm=" + o.optLong("hwm")
                     + " dir=" + o.optString("dir", "");
             ui.post(() -> {

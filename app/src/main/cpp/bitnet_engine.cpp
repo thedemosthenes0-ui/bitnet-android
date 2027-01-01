@@ -38,6 +38,7 @@
 #include <signal.h>
 #include <exception>
 #include <android/log.h>
+#include <arm_neon.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -225,10 +226,14 @@ struct NApi {
     int (*compStoreNetwork)(void*, void*, size_t) = nullptr;
     int (*modelRestore)(void**, void**, const void*, size_t) = nullptr;
     int (*compSetCaching)(void*, const char*, const uint8_t*) = nullptr;
+    int (*compSetOptHint)(void*, uint32_t) = nullptr;
+    int (*compSetPreference)(void*, int32_t) = nullptr;
+    int (*compSetPriority)(void*, int) = nullptr;
     int (*execCreate)(void*, void**) = nullptr;
     void (*execFree)(void*) = nullptr;
     int (*execSetInput)(void*, int32_t, const void*, const void*, size_t) = nullptr;
     int (*execSetOutput)(void*, int32_t, const void*, void*, size_t) = nullptr;
+    int (*execSetBoostHint)(void*, uint8_t) = nullptr;
     int (*execCompute)(void*) = nullptr;
 };
 
@@ -272,6 +277,10 @@ static bool api_load(NApi& a) {
     LOAD(execSetInput, "NeuronExecution_setInput");
     LOAD(execSetOutput, "NeuronExecution_setOutput");
     LOAD(execCompute, "NeuronExecution_compute");
+    a.compSetOptHint = reinterpret_cast<decltype(a.compSetOptHint)>(dlsym(h, "NeuronCompilation_setOptimizationHint"));
+    a.compSetPreference = reinterpret_cast<decltype(a.compSetPreference)>(dlsym(h, "NeuronCompilation_setPreference"));
+    a.compSetPriority = reinterpret_cast<decltype(a.compSetPriority)>(dlsym(h, "NeuronCompilation_setPriority"));
+    a.execSetBoostHint = reinterpret_cast<decltype(a.execSetBoostHint)>(dlsym(h, "NeuronExecution_setBoostHint"));
 #undef LOAD
     return true;
 }
@@ -428,6 +437,14 @@ static int g_cache_cc_rc = -99;
 static char g_cache_last_err[256] = "";
 static std::string g_model_path, g_cache_dir;
 static bool g_cache_enabled = true;
+// Neuron compile/exec tuning knobs (--opthint, --pref, --boost). Defaults push
+// the compiler to use every APU core (LOW_LATENCY | DEEP_FUSION) and run the
+// execution at turbo frequency.
+static int g_opt_hint = 3;   // 0=off, 1=LOW_LATENCY, 2=DEEP_FUSION, 3=both
+static int g_pref = 3;       // 3=TURBO_BOOST, 1=FAST_SINGLE_ANSWER
+static int g_priority = 110; // HIGH
+static int g_boost = 100;    // 0..100
+static int g_opt_rc = -99, g_pref_rc = -99, g_prio_rc = -99, g_boost_rc = -99;
 
 static bool file_exists(const std::string& p) {
     struct stat st;
@@ -474,6 +491,7 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
                 void* exec = nullptr;
                 int re = g_api.execCreate(comp, &exec);
                 if (re == 0 && exec) {
+                    if (g_boost && g_api.execSetBoostHint) g_boost_rc = g_api.execSetBoostHint(exec, (uint8_t)g_boost);
                     net.model = model; net.comp = comp; net.exec = exec;
                     g_cache_restored++;
                     buf.clear(); buf.shrink_to_fit();
@@ -538,6 +556,9 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
         // reuses compiled subgraphs across launches; first launch fills the dir.
         uint64_t hsh = 1469598103934665603ULL;
         for (const char* p = label; *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
+        // compile options are part of the cache key so stale variants never mix
+        hsh ^= (uint64_t)(g_opt_hint * 131 + g_pref * 17 + g_priority); hsh *= 1099511628211ULL;
+        for (const char* p = "v29"; *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
         for (int salt = 0; salt < 4; ++salt) {
             hsh ^= (uint64_t)salt * 0x9E3779B97F4A7C15ULL;
             hsh *= 1099511628211ULL;
@@ -548,6 +569,25 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
             g_cache_cc_rc = src;
             if (src == 0) { ccUsed = true; break; }
         }
+    }
+    if (rc == 0 && g_opt_hint) {
+        if (g_api.compSetOptHint) g_opt_rc = g_api.compSetOptHint(comp, (uint32_t)g_opt_hint);
+        else g_opt_rc = -98;
+        if (g_opt_rc != 0 && g_opt_hint != 1 && g_api.compSetOptHint) {
+            // some hints rejected for this net: retry with plain LOW_LATENCY
+            g_opt_rc = g_api.compSetOptHint(comp, 1u);
+        }
+        if (g_opt_rc == 0) g_opt_rc = 1;
+    }
+    if (rc == 0 && g_pref) {
+        if (g_api.compSetPreference) {
+            g_pref_rc = g_api.compSetPreference(comp, g_pref);
+            if (g_pref_rc != 0 && g_pref != 1) g_pref_rc = g_api.compSetPreference(comp, 1);
+        } else g_pref_rc = -98;
+    }
+    if (rc == 0 && g_priority) {
+        if (g_api.compSetPriority) g_prio_rc = g_api.compSetPriority(comp, g_priority);
+        else g_prio_rc = -98;
     }
     if (rc == 0) rc = g_api.compFinish(comp);
     if (rc != 0 && ccUsed) {
@@ -572,6 +612,7 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
         g_api.modelFree(model);
         return false;
     }
+    if (g_boost && g_api.execSetBoostHint) g_boost_rc = g_api.execSetBoostHint(exec, (uint8_t)g_boost);
     net.model = model; net.comp = comp; net.exec = exec;
 
     // 3. store compiled network for next launch
@@ -609,6 +650,7 @@ static void net_release(NpuNet& n) {
 
 static double g_p_io = 0, g_p_comp = 0, g_p_lm = 0, g_p_fwd = 0;
 static double g_p_attn = 0, g_p_prep = 0, g_p_post = 0;
+static double g_p_cat[4] = {0, 0, 0, 0};
 static int g_p_calls = 0;
 static inline bool net_run(NpuNet& n) {
     double a = now_ms();
@@ -906,8 +948,8 @@ static bool engine_load() {
         if (!load_layer(l, &restored, &compiled)) return false;
     }
     if (!load_lmhead(&restored, &compiled)) return false;
-    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"cc_rc\":%d,\"err\":\"%s\",\"rss\":%ld,\"hwm\":%ld}",
-       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_cc_rc, g_cache_last_err, read_rss_kb(), read_hwm_kb());
+    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"cc_rc\":%d,\"opt_rc\":%d,\"pref_rc\":%d,\"prio_rc\":%d,\"boost_rc\":%d,\"err\":\"%s\",\"rss\":%ld,\"hwm\":%ld}",
+       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_cc_rc, g_opt_rc, g_pref_rc, g_prio_rc, g_boost_rc, g_cache_last_err, read_rss_kb(), read_hwm_kb());
     size_t kv = (size_t)g_layers * g_ctx * KVDIM;
     g_kcache.assign(kv, 0);
     g_vcache.assign(kv, 0);
@@ -985,7 +1027,9 @@ struct NpuBackend : Backend {
             memset(n.in.data() + zs, 0, (n.in.size() - zs) * 2);
         }
         g_p_prep += now_ms() - tp;
+        double tr0 = now_ms();
         if (!net_run(n)) return false;
+        if (which >= 0 && which < 4) g_p_cat[which] += now_ms() - tr0;
         // copy logical columns only (n.N may be padded larger than N)
         double tq = now_ms();
         for (int b = 0; b < B; ++b) {
@@ -1040,7 +1084,21 @@ struct Work {
     int B;
     std::vector<float> x, h, qkv, attn, gu, act, o2, scores;
     std::vector<float> logits;
+    std::vector<float> kbuf, vbuf; // [ctx][HD] float tile of one kv head
 };
+
+static inline float dot_f32(const float* a, const float* b, int n) {
+    float32x4_t s0 = vdupq_n_f32(0.f), s1 = vdupq_n_f32(0.f);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        s0 = vmlaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+        s1 = vmlaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    for (; i + 3 < n; i += 4) s0 = vmlaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+    float r = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; i < n; ++i) r += a[i] * b[i];
+    return r;
+}
 static Work g_work;
 
 static void work_init(int B) {
@@ -1054,6 +1112,8 @@ static void work_init(int B) {
     g_work.o2.resize((size_t)B * HIDDEN);
     g_work.scores.resize(g_ctx + 8);
     g_work.logits.resize(VOCAB);
+    g_work.kbuf.resize((size_t)g_ctx * HD);
+    g_work.vbuf.resize((size_t)g_ctx * HD);
 }
 
 static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
@@ -1083,38 +1143,52 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
         for (int i = 0; i < KVDIM; ++i) kdst[i] = f2h(k[i]);
         for (int i = 0; i < KVDIM; ++i) vdst[i] = f2h(v[i]);
     }
-    // attention
+    // attention (NEON: convert each kv-head K/V tile to float once, vector dot/accum)
     for (int b = 0; b < validB; ++b) {
         int pos = pos0 + b;
         int len = pos + 1;
         const float* row = w.qkv.data() + (size_t)b * QKVN;
         float* aout = w.attn.data() + (size_t)b * HIDDEN;
-        for (int hd = 0; hd < NHEADS; ++hd) {
-            int kvh = hd / GQA_REP;
-            const float* q = row + hd * HD;
+        float* kf = w.kbuf.data();
+        float* vf = w.vbuf.data();
+        float* sc = w.scores.data();
+        for (int kvh = 0; kvh < NKV; ++kvh) {
             const int kvo = kvh * HD;
-            float maxs = -1e30f;
             for (int t = 0; t < len; ++t) {
-                const uint16_t* kt = kc + (size_t)t * KVDIM + kvo;
-                float dot = 0.f;
-                for (int d = 0; d < HD; ++d) dot += q[d] * h2f(kt[d]);
-                dot *= ATTN_SCALE;
-                w.scores[t] = dot;
-                if (dot > maxs) maxs = dot;
+                const __fp16* kt = (const __fp16*)(kc + (size_t)t * KVDIM + kvo);
+                const __fp16* vt = (const __fp16*)(vc + (size_t)t * KVDIM + kvo);
+                float* kd = kf + (size_t)t * HD;
+                float* vd = vf + (size_t)t * HD;
+                for (int d = 0; d < HD; ++d) { kd[d] = (float)kt[d]; vd[d] = (float)vt[d]; }
             }
-            float sum = 0.f;
-            for (int t = 0; t < len; ++t) {
-                float e = expf(w.scores[t] - maxs);
-                w.scores[t] = e;
-                sum += e;
-            }
-            float inv = 1.0f / sum;
-            float* o = aout + hd * HD;
-            for (int d = 0; d < HD; ++d) o[d] = 0.f;
-            for (int t = 0; t < len; ++t) {
-                float wt = w.scores[t] * inv;
-                const uint16_t* vt = vc + (size_t)t * KVDIM + kvo;
-                for (int d = 0; d < HD; ++d) o[d] += wt * h2f(vt[d]);
+            for (int r = 0; r < GQA_REP; ++r) {
+                int hd = kvh * GQA_REP + r;
+                const float* q = row + hd * HD;
+                float maxs = -1e30f;
+                for (int t = 0; t < len; ++t) {
+                    float dot = dot_f32(q, kf + (size_t)t * HD, HD) * ATTN_SCALE;
+                    sc[t] = dot;
+                    if (dot > maxs) maxs = dot;
+                }
+                float sum = 0.f;
+                for (int t = 0; t < len; ++t) {
+                    float e = expf(sc[t] - maxs);
+                    sc[t] = e;
+                    sum += e;
+                }
+                float inv = 1.0f / sum;
+                float* o = aout + hd * HD;
+                memset(o, 0, HD * sizeof(float));
+                for (int t = 0; t < len; ++t) {
+                    float wt = sc[t] * inv;
+                    const float* vt = vf + (size_t)t * HD;
+                    float32x4_t wv = vdupq_n_f32(wt);
+                    for (int d = 0; d < HD; d += 4) {
+                        float32x4_t oo = vld1q_f32(o + d);
+                        oo = vfmaq_f32(oo, wv, vld1q_f32(vt + d));
+                        vst1q_f32(o + d, oo);
+                    }
+                }
             }
         }
     }
@@ -1375,6 +1449,7 @@ static bool run_gen(const std::string& line) {
     g_p_io = g_p_comp = g_p_lm = g_p_fwd = 0;
     g_p_attn = g_p_prep = g_p_post = 0;
     g_p_calls = 0;
+    for (int i = 0; i < 4; ++i) g_p_cat[i] = 0;
     int decodeFwd = 0;
     while (generated < maxNew) {
         if (g_stopReq.load()) { reason = "stop"; break; }
@@ -1404,9 +1479,10 @@ static bool run_gen(const std::string& line) {
     }
     if (decodeFwd > 0) {
         ev("{\"ev\":\"perf\",\"n\":%d,\"calls\":%d,\"io\":%.2f,\"comp\":%.2f,\"lm\":%.2f,\"fwd\":%.2f,"
-           "\"attn\":%.2f,\"prep\":%.2f,\"post\":%.2f}",
+           "\"attn\":%.2f,\"prep\":%.2f,\"post\":%.2f,\"qkv\":%.2f,\"oproj\":%.2f,\"gu\":%.2f,\"dn\":%.2f}",
            decodeFwd, g_p_calls, g_p_io / decodeFwd, g_p_comp / decodeFwd, g_p_lm / decodeFwd, g_p_fwd / decodeFwd,
-           g_p_attn / decodeFwd, g_p_prep / decodeFwd, g_p_post / decodeFwd);
+           g_p_attn / decodeFwd, g_p_prep / decodeFwd, g_p_post / decodeFwd,
+           g_p_cat[0] / decodeFwd, g_p_cat[1] / decodeFwd, g_p_cat[2] / decodeFwd, g_p_cat[3] / decodeFwd);
     }
     double total = now_ms() - t0;
     double tokMs = generated > 0 ? (lastTokStart - genStart) : 0.0;
@@ -1628,6 +1704,10 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--compile-only") == 0) compileOnly = true;
         else if (strcmp(a, "--nocache") == 0) g_cache_enabled = false;
         else if (strcmp(a, "--nopad") == 0) g_pad2560_to = 0;
+        else if (strcmp(a, "--opthint") == 0 && i + 1 < argc) g_opt_hint = atoi(argv[++i]);
+        else if (strcmp(a, "--pref") == 0 && i + 1 < argc) g_pref = atoi(argv[++i]);
+        else if (strcmp(a, "--priority") == 0 && i + 1 < argc) g_priority = atoi(argv[++i]);
+        else if (strcmp(a, "--boost") == 0 && i + 1 < argc) g_boost = atoi(argv[++i]);
     }
     if (g_batch < 1) g_batch = 1;
     if (g_batch > 64) g_batch = 64;
