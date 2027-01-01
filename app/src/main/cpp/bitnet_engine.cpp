@@ -578,6 +578,7 @@ static void net_release(NpuNet& n) {
 }
 
 static double g_p_io = 0, g_p_comp = 0, g_p_lm = 0, g_p_fwd = 0;
+static double g_p_attn = 0, g_p_prep = 0, g_p_post = 0;
 static int g_p_calls = 0;
 static inline bool net_run(NpuNet& n) {
     double a = now_ms();
@@ -943,6 +944,7 @@ struct NpuBackend : Backend {
         NpuNet& n = f.net;
         const int K = f.K, N = f.N;
         if ((int)g_actbuf.size() < K) g_actbuf.resize(K);
+        double tp = now_ms();
         for (int b = 0; b < B; ++b) {
             quant_act_row(in + (size_t)b * K, K, g_actbuf.data());
             uint16_t* dst = n.in.data() + (size_t)b * K;
@@ -953,13 +955,16 @@ struct NpuBackend : Backend {
             size_t zs = (size_t)B * K;
             memset(n.in.data() + zs, 0, (n.in.size() - zs) * 2);
         }
+        g_p_prep += now_ms() - tp;
         if (!net_run(n)) return false;
         // copy logical columns only (n.N may be padded larger than N)
+        double tq = now_ms();
         for (int b = 0; b < B; ++b) {
             const uint16_t* src = n.out.data() + (size_t)b * n.N;
             float* dst = out + (size_t)b * N;
             for (int j = 0; j < N; ++j) dst[j] = h2f(src[j]);
         }
+        g_p_post += now_ms() - tq;
         return true;
     }
 };
@@ -1034,6 +1039,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
     // qkv
     if (!bk.fc(l, 0, h, B, w.qkv.data())) return false;
     // rope + kv store (only valid rows)
+    double tatt = now_ms();
     uint16_t* kc = g_kcache.data() + (size_t)l * g_ctx * KVDIM;
     uint16_t* vc = g_vcache.data() + (size_t)l * g_ctx * KVDIM;
     for (int b = 0; b < validB; ++b) {
@@ -1083,6 +1089,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
             }
         }
     }
+    g_p_attn += now_ms() - tatt;
     // attn sub norm (valid rows; padded rows harmless: norm them too but they are not used)
     for (int b = 0; b < validB; ++b) {
         float* a = w.attn.data() + (size_t)b * HIDDEN;
@@ -1337,6 +1344,7 @@ static bool run_gen(const std::string& line) {
     int curLogitsValid = haveLogits ? 1 : 0;
     // decode-phase profiling accumulators
     g_p_io = g_p_comp = g_p_lm = g_p_fwd = 0;
+    g_p_attn = g_p_prep = g_p_post = 0;
     g_p_calls = 0;
     int decodeFwd = 0;
     while (generated < maxNew) {
@@ -1366,8 +1374,10 @@ static bool run_gen(const std::string& line) {
         curLogitsValid = 1;
     }
     if (decodeFwd > 0) {
-        ev("{\"ev\":\"perf\",\"n\":%d,\"calls\":%d,\"io\":%.2f,\"comp\":%.2f,\"lm\":%.2f,\"fwd\":%.2f}",
-           decodeFwd, g_p_calls, g_p_io / decodeFwd, g_p_comp / decodeFwd, g_p_lm / decodeFwd, g_p_fwd / decodeFwd);
+        ev("{\"ev\":\"perf\",\"n\":%d,\"calls\":%d,\"io\":%.2f,\"comp\":%.2f,\"lm\":%.2f,\"fwd\":%.2f,"
+           "\"attn\":%.2f,\"prep\":%.2f,\"post\":%.2f}",
+           decodeFwd, g_p_calls, g_p_io / decodeFwd, g_p_comp / decodeFwd, g_p_lm / decodeFwd, g_p_fwd / decodeFwd,
+           g_p_attn / decodeFwd, g_p_prep / decodeFwd, g_p_post / decodeFwd);
     }
     double total = now_ms() - t0;
     double tokMs = generated > 0 ? (lastTokStart - genStart) : 0.0;

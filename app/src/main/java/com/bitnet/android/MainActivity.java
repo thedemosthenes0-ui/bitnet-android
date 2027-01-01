@@ -1089,7 +1089,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             args.add("--ctx");
             args.add("2048");
             args.add("--batch");
-            args.add("16");
+            args.add("1");
             args.add("--verify");
             engine.start(this, args.toArray(new String[0]));
         } catch (Throwable e) {
@@ -1113,7 +1113,8 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
     @Override public void onEvent(String ev, JSONObject o) {
         if ("perf".equals(ev)) {
             lastPerf = "io=" + o.optString("io") + " comp=" + o.optString("comp") + " lm=" + o.optString("lm")
-                    + " fwd=" + o.optString("fwd") + " calls=" + o.optInt("calls");
+                    + " fwd=" + o.optString("fwd") + " attn=" + o.optString("attn") + " prep=" + o.optString("prep")
+                    + " post=" + o.optString("post") + " calls=" + o.optInt("calls");
             return;
         }
         if ("tok".equals(ev) || "done".equals(ev)) {
