@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1, in work (not released, not yet run on the phone)
+
+- A small draft model on the CPU guesses the next tokens and the NPU checks up to 8 at once. Every token is still sampled from BitNet itself.
+- Short chats (up to 1024 tokens) run on nets with half the window. Packed weights: 20 % faster with the same output.
+- "Quiz me" asks a question and waits for your answer, instead of starting the calculator or looking up the answer itself.
+- `tools/draft`: writes the training text, trains and scores the draft model per use case.
+
 ## 1.0 (36), 2027-01-01
 
 Measured on a Xiaomi 17T Pro, hot and busy: 45 to 55 ms per token at any context length in the benchmark (was 88 to 124), about 14 tok/s in a live chat at low battery. 188 of 188 tokens match the CPU reference. First start after the update compiles for about 3 minutes, later starts take about 10 s.

@@ -175,4 +175,11 @@ public class HarnessTest implements AgentHarness.Ui {
             assertTrue("room left: " + e.max, e.last.size() + e.max <= AgentHarness.CTX && e.max >= 300);
         }
     }
+
+    @Test public void quizQuestionEndsTheTurn() {
+        org.junit.Assert.assertTrue(AgentHarness.asksUser("What is the largest planet?\nA) Mars\nB) Jupiter\n\n"));
+        org.junit.Assert.assertTrue(AgentHarness.asksUser("Which gas do plants take in?\n"));
+        org.junit.Assert.assertFalse(AgentHarness.asksUser(""));
+        org.junit.Assert.assertFalse(AgentHarness.asksUser("Let me look that up. "));
+    }
 }

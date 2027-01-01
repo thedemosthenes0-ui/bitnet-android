@@ -30,6 +30,7 @@ public class AgentHarness {
     private static final int MIN_NEW = 320;
     private static final int MAX_ROUNDS = 3;
     private static final int[] STOP = {Tokenizer.EOT, Tokenizer.END_OF_TEXT};
+    private static final Pattern OPTIONS = Pattern.compile("(?m)^\\s*A[).][\\s\\S]*^\\s*B[).]");
     private static final Pattern TOOL = Pattern.compile("<tool\\s+name=\"([^\"]+)\"\\s*>\\s*([\\s\\S]*?)\\s*(</tool>|$)");
 
     private final EngineClient engine;
@@ -255,11 +256,16 @@ public class AgentHarness {
             if (decodeMs > 0) msg.tokPerSec = decoded * 1000.0 / decodeMs;
             show();
             Matcher t = TOOL.matcher(raw);
-            if (!stopped && toolsOn && rounds < MAX_ROUNDS && t.find() && !t.group(2).isEmpty()) runTool(t.group(1).trim(), t.group(2));
+            if (!stopped && toolsOn && rounds < MAX_ROUNDS && t.find() && !t.group(2).isEmpty() && !asksUser(raw.substring(0, t.start()))) runTool(t.group(1).trim(), t.group(2));
             else finish("");
         } else if (ev.equals("error")) {
             finish(o.optString("msg", "engine error"));
         }
+    }
+
+    /** A quiz question is the end of the turn: BitNet sometimes goes on to look up the answer, which gives it away. */
+    static boolean asksUser(String text) {
+        return OPTIONS.matcher(text).find() || text.trim().endsWith("?");
     }
 
     private void runTool(String name, String args) {
