@@ -1083,6 +1083,26 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
         }, "tok-load").start();
     }
 
+    /** Extra engine flags for testing without reinstalling: launch intent extra "engine_args" or args.txt in external files dir. */
+    private List<String> extraEngineArgs() {
+        List<String> out = new ArrayList<>();
+        try {
+            String raw = getIntent() != null ? getIntent().getStringExtra("engine_args") : null;
+            java.io.File f = new java.io.File(getExternalFilesDir(null), "args.txt");
+            if (f.isFile()) {
+                java.io.FileInputStream in = new java.io.FileInputStream(f);
+                byte[] b = new byte[(int) Math.min(4096, f.length())];
+                int n = in.read(b);
+                in.close();
+                if (n > 0) raw = (raw == null ? "" : raw + " ") + new String(b, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+            }
+            if (raw != null) {
+                for (String p : raw.trim().split("\\s+")) if (!p.isEmpty()) out.add(p);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
     private void startEngine() {
         if (destroyed) return;
         engineReady = false;
@@ -1098,6 +1118,12 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             args.add("--batch");
             args.add("8");
             args.add("--verify");
+            List<String> extra = extraEngineArgs();
+            if (!extra.isEmpty()) {
+                args.addAll(extra);
+                diagText.append("\nargs ").append(android.text.TextUtils.join(" ", extra));
+                refreshWelcomeDiag();
+            }
             engine.start(this, args.toArray(new String[0]));
         } catch (Throwable e) {
             String m = e.getMessage() == null ? e.toString() : e.getMessage();

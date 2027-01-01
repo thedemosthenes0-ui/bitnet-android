@@ -191,6 +191,7 @@ enum {
     N_TENSOR_QUANT8_ASYMM = 5, N_BOOL = 6, N_TENSOR_QUANT16_SYMM = 7,
     N_TENSOR_FLOAT16 = 8, N_TENSOR_BOOL8 = 9, N_FLOAT16 = 10,
     N_TENSOR_QUANT8_SYMM_PER_CHANNEL = 11,
+    N_TENSOR_QUANT4_SYMM = 9005, // NEURON_EXT_TENSOR_QUANT4_SYMM (LiteRT neuron_utils.cc)
 };
 enum { N_FULLY_CONNECTED = 9 };
 
@@ -445,6 +446,11 @@ static int g_pref = 3;       // 3=TURBO_BOOST, 1=FAST_SINGLE_ANSWER
 static int g_priority = 110; // HIGH
 static int g_boost = 100;    // 0..100
 static int g_opt_rc = -99, g_pref_rc = -99, g_prio_rc = -99, g_boost_rc = -99;
+// Weight format: 0=int8 per-channel (QUANT8_SYMM_PER_CHANNEL), 1=w4 (QUANT4_SYMM
+// per-tensor, weights still passed as unpacked int8 bytes), 2=probe raw type id.
+static int g_wformat = 0;
+static int g_probe_type = 0;
+static bool g_nolm = false;
 
 static bool file_exists(const std::string& p) {
     struct stat st;
@@ -476,7 +482,8 @@ static bool write_file_atomic(const std::string& p, const void* data, size_t len
 // Build/restore one FC net: fp16 [M,K] x int8 per-channel [N,K] -> fp16 [M,N]
 // (w is row-major [N][K], scales[N], no bias). Keeps model+comp+exec alive.
 static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const float* scales,
-                        const std::string& cacheFile, bool allowCache, const char* label) {
+                        const std::string& cacheFile, bool allowCache, const char* label,
+                        int wtype = 0, float wscale = 1.0f) {
     net.M = M; net.K = K; net.N = N; net.label = label;
     net.in.assign((size_t)M * K, 0);
     net.out.assign((size_t)M * N, 0);
@@ -518,25 +525,35 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
     if (rc != 0 || !model) return false;
     uint32_t dIn[2] = {(uint32_t)M, (uint32_t)K}, dW[2] = {(uint32_t)N, (uint32_t)K};
     uint32_t dB[1] = {(uint32_t)N}, dOut[2] = {(uint32_t)M, (uint32_t)N};
+    int wtypeId = wtype == 0 ? N_TENSOR_QUANT8_SYMM_PER_CHANNEL
+                 : (wtype == 1 ? N_TENSOR_QUANT4_SYMM : g_probe_type);
     OperandType tIn{N_TENSOR_FLOAT16, 2, dIn, 0.f, 0};
-    OperandType tW{N_TENSOR_QUANT8_SYMM_PER_CHANNEL, 2, dW, 0.f, 0};
+    // QUANT4_SYMM per-tensor: scale goes in OperandType, zeroPoint 0; values are
+    // passed unpacked as int8 (1 byte/element) exactly like LiteRT's MediaTek map.
+    OperandType tW{wtypeId, 2, dW, wtype == 0 ? 0.f : wscale, 0};
     OperandType tB{N_TENSOR_FLOAT16, 1, dB, 0.f, 0};
     OperandType tAct{N_INT32, 0, nullptr, 0.f, 0};
     OperandType tOut{N_TENSOR_FLOAT16, 2, dOut, 0.f, 0};
     rc |= g_api.modelAddOperand(model, &tIn);
-    rc |= g_api.modelAddOperand(model, &tW);
+    int rcW = g_api.modelAddOperand(model, &tW);
+    if (rcW != 0) ev("{\"ev\":\"error\",\"msg\":\"weight operand rejected %s type=%d rc=%d\"}", label, wtypeId, rcW);
+    rc |= rcW;
     rc |= g_api.modelAddOperand(model, &tB);
     rc |= g_api.modelAddOperand(model, &tAct);
     rc |= g_api.modelAddOperand(model, &tOut);
-    rc |= g_api.modelSetOperandValue(model, 1, w, (size_t)N * K);
+    int rcV = g_api.modelSetOperandValue(model, 1, w, (size_t)N * K);
+    if (rcV != 0) ev("{\"ev\":\"error\",\"msg\":\"weight value rejected %s type=%d bytes=%zu rc=%d\"}", label, wtypeId, (size_t)N * K, rcV);
+    rc |= rcV;
     {
         std::vector<uint16_t> zeroBias(N, 0);
         rc |= g_api.modelSetOperandValue(model, 2, zeroBias.data(), zeroBias.size() * 2);
     }
     int32_t relu = 0;
     rc |= g_api.modelSetOperandValue(model, 3, &relu, sizeof(relu));
-    SymmPerChannelQuantParams pc{0, (uint32_t)N, scales};
-    rc |= g_api.modelSetSymmPerChannel(model, 1, &pc);
+    if (wtype == 0) {
+        SymmPerChannelQuantParams pc{0, (uint32_t)N, scales};
+        rc |= g_api.modelSetSymmPerChannel(model, 1, &pc);
+    }
     uint32_t ins[4] = {0, 1, 2, 3}, outs[1] = {4};
     rc |= g_api.modelAddOperation(model, N_FULLY_CONNECTED, 4, ins, 1, outs);
     uint32_t mi[1] = {0}, mo[1] = {4};
@@ -558,7 +575,8 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
         for (const char* p = label; *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
         // compile options are part of the cache key so stale variants never mix
         hsh ^= (uint64_t)(g_opt_hint * 131 + g_pref * 17 + g_priority); hsh *= 1099511628211ULL;
-        for (const char* p = "v29"; *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
+        const char* cver = wtype == 0 ? "v29" : (wtype == 1 ? "w4a" : "wta");
+        for (const char* p = cver; *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
         for (int salt = 0; salt < 4; ++salt) {
             hsh ^= (uint64_t)salt * 0x9E3779B97F4A7C15ULL;
             hsh *= 1099511628211ULL;
@@ -687,6 +705,7 @@ static int g_pad2560_to = 3584; // 0 disables padding
 struct NpuFC {
     NpuNet net;
     int M = 0, K = 0, N = 0; // logical shape (net.N may be larger: padded rows)
+    std::vector<float> rescale; // per-output-column s_t/S (empty unless per-tensor w4)
     bool valid() const { return net.valid(); }
 };
 static NpuFC g_nets[N_LAYERS_MAX][4];
@@ -791,6 +810,7 @@ static bool build_layer_net(int l, int which, int M, const char* netName, int K,
                             int* restoredCount, int* compiledCount) {
     std::vector<int8_t> w((size_t)N * K);
     std::vector<float> sc(N, 1.0f);
+    std::vector<float> compScale(packedNames.size(), 1.0f);
     int idx = 0;
     for (size_t t = 0; t < packedNames.size(); ++t) {
         int tn = outNs[t];
@@ -801,6 +821,7 @@ static bool build_layer_net(int l, int which, int M, const char* netName, int K,
         }
         float s = 1.0f;
         if (t < scaleNames.size() && !scaleNames[t].empty()) s = st_bf16_scalar(scaleNames[t]);
+        compScale[t] = s;
         unpack_ternary(packed, tn, K, w.data() + (size_t)outOffsets[t] * K);
         for (int n = 0; n < tn; ++n) sc[outOffsets[t] + n] = s;
         idx += tn;
@@ -811,6 +832,22 @@ static bool build_layer_net(int l, int which, int M, const char* netName, int K,
     }
     NpuFC& fc = g_nets[l][which];
     fc.M = M; fc.K = K; fc.N = N;
+    int wtype = g_wformat;
+    float wscale = 1.0f;
+    fc.rescale.clear();
+    if (wtype != 0) {
+        // Single per-tensor scale S = max component scale; the NPU computes
+        // S * dot(act, w) and we rescale each output column by s_t/S on CPU.
+        float S = 0.f;
+        for (size_t t = 0; t < packedNames.size(); ++t) if (compScale[t] > S) S = compScale[t];
+        if (!(S > 0.f)) S = 1.0f;
+        wscale = S;
+        fc.rescale.assign(N, 1.0f / S);
+        for (size_t t = 0; t < packedNames.size(); ++t) {
+            float r = compScale[t] / S;
+            for (int n = 0; n < outNs[t]; ++n) fc.rescale[outOffsets[t] + n] = r;
+        }
+    }
     int Nmodel = N;
     if (g_pad2560_to > N && (which == 1 || which == 3) && N == HIDDEN) Nmodel = g_pad2560_to;
     const int8_t* wptr = w.data();
@@ -832,7 +869,7 @@ static bool build_layer_net(int l, int which, int M, const char* netName, int K,
     char label[80];
     snprintf(label, sizeof(label), "l%02d_%s", l, netName);
     double t0 = now_ms();
-    bool ok = net_prepare(fc.net, M, K, Nmodel, wptr, scptr, cachePath, g_cache_enabled && M != 0, label);
+    bool ok = net_prepare(fc.net, M, K, Nmodel, wptr, scptr, cachePath, g_cache_enabled && M != 0, label, wtype, wscale);
     double dt = now_ms() - t0;
     if (!ok) return false;
     if (existed) ++*restoredCount; else ++*compiledCount;
@@ -947,7 +984,7 @@ static bool engine_load() {
     for (int l = 0; l < g_layers; ++l) {
         if (!load_layer(l, &restored, &compiled)) return false;
     }
-    if (!load_lmhead(&restored, &compiled)) return false;
+    if (!g_nolm && !load_lmhead(&restored, &compiled)) return false;
     ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"cc_rc\":%d,\"opt_rc\":%d,\"pref_rc\":%d,\"prio_rc\":%d,\"boost_rc\":%d,\"err\":\"%s\",\"rss\":%ld,\"hwm\":%ld}",
        g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_cc_rc, g_opt_rc, g_pref_rc, g_prio_rc, g_boost_rc, g_cache_last_err, read_rss_kb(), read_hwm_kb());
     size_t kv = (size_t)g_layers * g_ctx * KVDIM;
@@ -1106,6 +1143,13 @@ struct NpuBackend : Backend {
         double tq = now_ms();
         for (int b = 0; b < B; ++b) {
             f16_to_f32_row(n.out.data() + (size_t)b * n.N, N, out + (size_t)b * N);
+        }
+        if (!f.rescale.empty()) {
+            const float* rs = f.rescale.data();
+            for (int b = 0; b < B; ++b) {
+                float* row = out + (size_t)b * N;
+                for (int i = 0; i < N; ++i) row[i] *= rs[i];
+            }
         }
         g_p_post += now_ms() - tq;
         return true;
@@ -1683,6 +1727,7 @@ static void run_verify() {
                 return;
             }
             for (int n = 0; n < N; ++n) got[n] = h2f(net.out[n]);
+            if (!f.rescale.empty()) for (int n = 0; n < N; ++n) got[n] *= f.rescale[n];
             const CpuLayerW& cw = g_cpuw[0];
             std::vector<float> exp(N, 0.f);
             for (int n = 0; n < N; ++n) {
@@ -1698,7 +1743,7 @@ static void run_verify() {
         ones_probe(2, "gateup_ones");
         ones_probe(3, "down_ones");
         // lm_head (N=128256) with ones input
-        {
+        if (g_lmhead.valid()) {
             NpuNet& net = g_lmhead;
             const int K = net.K, N = net.N;
             for (int k = 0; k < K; ++k) net.in[k] = f2h(1.0f);
@@ -1783,6 +1828,16 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--pref") == 0 && i + 1 < argc) g_pref = atoi(argv[++i]);
         else if (strcmp(a, "--priority") == 0 && i + 1 < argc) g_priority = atoi(argv[++i]);
         else if (strcmp(a, "--boost") == 0 && i + 1 < argc) g_boost = atoi(argv[++i]);
+        else if (strcmp(a, "--w4") == 0) g_wformat = 1;
+        else if (strcmp(a, "--wtype") == 0 && i + 1 < argc) { g_probe_type = atoi(argv[++i]); g_wformat = 2; }
+        else if (strcmp(a, "--nolm") == 0) g_nolm = true;
+    }
+    if (g_wformat != 0 && !g_cache_dir.empty()) {
+        // distinct cache dirs so w4 / probe nets never collide with int8 tokens
+        char suf[32];
+        if (g_wformat == 1) snprintf(suf, sizeof(suf), "/w4");
+        else snprintf(suf, sizeof(suf), "/wt%d", g_probe_type);
+        g_cache_dir += suf;
     }
     if (g_batch < 1) g_batch = 1;
     if (g_batch > 64) g_batch = 64;
