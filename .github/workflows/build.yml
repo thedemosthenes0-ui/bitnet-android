@@ -47,34 +47,14 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build CLI probe (also packaged as libnpucli.so in the APK)
-        run: |
-          set -e
-          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          NDKROOT="$SDK/ndk/$NDK_VERSION"
-          ls "$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin" | head -3
-          CXX="$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
-          "$CXX" -O2 -std=c++17 -DBITNET_PROBE_MAIN -static-libstdc++ -static-libgcc app/src/main/cpp/npu_probe.cpp -o npu_probe_cli -llog -ldl
-          ls -lh npu_probe_cli
-          file npu_probe_cli
-          "$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d npu_probe_cli | grep NEEDED || true
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          cp npu_probe_cli app/src/main/jniLibs/arm64-v8a/libnpucli.so
-          chmod +x app/src/main/jniLibs/arm64-v8a/libnpucli.so
-          "$CXX" -O3 -std=c++17 -static-libstdc++ -static-libgcc app/src/main/cpp/bitnet_engine.cpp -o bitnet_engine_cli -llog -ldl
-          ls -lh bitnet_engine_cli
-          "$NDKROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d bitnet_engine_cli | grep NEEDED || true
-          cp bitnet_engine_cli app/src/main/jniLibs/arm64-v8a/libbitnet_engine.so
-          chmod +x app/src/main/jniLibs/arm64-v8a/libbitnet_engine.so
-
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Test and build the APK (the engine is built by CMake)
+        run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
 
       - name: Collect APK
         run: |
           set -e
           cp app/build/outputs/apk/debug/app-debug.apk bitnet-probe.apk
-          ls -lh bitnet-probe.apk npu_probe_cli bitnet_engine_cli
+          ls -lh bitnet-probe.apk
           unzip -l bitnet-probe.apk | grep -E 'lib/|AndroidManifest' | head -20
 
       - name: Upload artifact
@@ -83,8 +63,7 @@ jobs:
           name: bitnet-probe-apk
           path: |
             bitnet-probe.apk
-            npu_probe_cli
-            bitnet_engine_cli
+            app/build/screens
 
       - name: Publish rolling release
         env:
@@ -92,7 +71,6 @@ jobs:
         run: |
           set -e
           TAG="probe-latest"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --title "BitNet probe (latest)" --notes "Rolling debug APK from $GITHUB_SHA"
-          gh release upload "$TAG" bitnet-probe.apk npu_probe_cli bitnet_engine_cli --clobber
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --title "BitNet (latest)" --notes "Rolling debug APK from $GITHUB_SHA"
+          gh release upload "$TAG" bitnet-probe.apk --clobber
           echo "APK: https://github.com/${{ github.repository }}/releases/download/$TAG/bitnet-probe.apk"
-          echo "CLI: https://github.com/${{ github.repository }}/releases/download/$TAG/npu_probe_cli"

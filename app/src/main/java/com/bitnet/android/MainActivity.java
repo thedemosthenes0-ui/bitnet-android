@@ -1,1223 +1,817 @@
 package com.bitnet.android;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.Color;
+import android.content.res.ColorStateList;
 import android.graphics.Insets;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Editable;
 import android.text.InputType;
-import android.text.TextUtils;
-import android.util.TypedValue;
+import android.text.TextWatcher;
+import android.text.format.DateUtils;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
-import java.io.File;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-/** BitNet b1.58 2B4T on the MediaTek NPU: downloader, engine loader, chat UI, agent view. */
-public class MainActivity extends Activity implements EngineClient.Listener, AgentHarness.Ui {
-    private static final int BG = 0xFF0E0F11;
-    private static final int PANEL = 0xFF17191C;
-    private static final int PANEL2 = 0xFF131518;
-    private static final int LINE = 0xFF1E2126;
-    private static final int TEXT = 0xFFECEDEF;
-    private static final int DIM = 0xFF9AA0A8;
-    private static final int FAINT = 0xFF666C74;
-    private static final int ACCENT = 0xFF7FB4FF;
-    private static final int GREEN = 0xFF7FE0A8;
-    private static final int GREEN_BG = 0xFF143026;
-    private static final int YELLOW = 0xFFF2C94C;
-    private static final int YELLOW_BG = 0xFF332A14;
-    private static final int RED = 0xFFFF8A80;
-    private static final int RED_BG = 0xFF2A1D1D;
-    private static final int TEAL = 0xFF6FD3C7;
+/** The whole app: model download, chat, history, sources and settings, on plain views. */
+public class MainActivity extends Activity implements AgentHarness.Ui, EngineClient.Listener, MessageView.Actions {
+    private static final String[][] IDEAS = {
+            {"Explain something", "Explain how a neural processing unit differs from a GPU, in simple terms."},
+            {"Write code", "Write a Python function that finds the longest word in a sentence."},
+            {"Draft a message", "Draft a short, polite message asking a colleague to move our meeting to tomorrow."},
+            {"Look something up", "Search the web for today's top technology news and summarise it."}};
 
-    private static final String PREFS = "bitnet";
-    private static final String PREF_DL_ID = "dl_id";
+    private enum State { STARTING, COMPILING, READY, FAILED }
 
-    private FrameLayout root;
-    private LinearLayout downloadView, chatView, sitesPanel, loadOverlay;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService work = Executors.newSingleThreadExecutor();
+    private W w;
+    private SharedPreferences prefs;
 
-    // download views
-    private ProgressBar dlProgress;
-    private TextView tvDlStatus, tvTokStatus, btnDownload;
-    private long downloadId = -1;
-    private boolean downloadPolling = false;
-    private long lastBytes = 0, lastTime = 0;
-    private boolean tokenizerDlRunning = false;
-
-    // chat views
-    private ScrollView chatScroll;
-    private LinearLayout msgContainer;
-    private TextView welcomeView, tvNpu, tvRate, tvSites, tvNew, btnSend;
+    private FrameLayout root, chatArea;
+    private View chatScreen, setupScreen, sheet;
+    private LinearLayout messages, empty, prepCard;
+    private ScrollView scroll;
     private EditText input;
-    private TextView tvReasonLabel, tvReason, tvAnswer, tvFooter;
-    private LinearLayout toolsBox;
-    private LinearLayout curMsg;
-    private String curReasoning = "", curAnswer = "";
-    private boolean reasonTouched = false;
-    private TextView curToolStatus, curToolResult;
-    private final ArrayDeque<Long> tokTimes = new ArrayDeque<>();
-    private String lastRateText = "";
-    private String lastPerf = "";
-    private String lastPrefill = "";
-    private long turnStartMs = 0;
-    private long ttftMs = -1;
+    private TextView status, toolsChip, prepTitle, prepText;
+    private ProgressBar prepBar;
+    private ImageView send, sources, jump;
 
-    // sites panel
-    private LinearLayout sitesList;
-    private TextView tvSitesCount;
+    private TextView setupText, setupButton;
+    private ProgressBar setupBar;
+    private long downloadId = -1, lastBytes, lastTime;
+    private double speed;
 
-    // load overlay
-    private TextView tvLoadTitle, tvLoadDetail, tvLoadPct, btnRetry, tvLoadLog;
-    private ProgressBar loadProgress;
-    private long loadStart = 0;
-    private boolean loadFailed = false;
-    private String lastLoadDetail = "";
-
-    // engine
     private EngineClient engine;
     private Tokenizer tokenizer;
     private AgentHarness harness;
-    private final StringBuilder diagText = new StringBuilder();
-    private boolean engineStartedOnce = false;
-    private volatile boolean engineReady = false;
-    private boolean started = false;
-    private boolean destroyed = false;
+    private State state = State.STARTING;
+    private int loadDone, loadTotal = 1, crashes;
+    private long loadStart;
+    private boolean started, destroyed, atBottom = true, updatePosted;
+    private String failure = "";
 
-    private final Runnable downloadTick = new Runnable() {
-        @Override public void run() {
-            if (destroyed || !downloadPolling) return;
-            pollDownloadOnce();
-            if (downloadPolling) ui.postDelayed(this, 500);
-        }
-    };
+    private Chat chat = new Chat();
+    private Chat.Message live;      // answer being written, or waiting for the engine
+    private boolean queued;         // live waits for the engine
+    private MessageView liveView;
+    private List<Chat> history = new ArrayList<>();
 
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(BG);
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        w = new W(this);
+        prefs = getSharedPreferences("bitnet", MODE_PRIVATE);
         engine = new EngineClient(this);
         root = new FrameLayout(this);
-        root.setBackgroundColor(BG);
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
-            v.setPadding(0, i.top, 0, i.bottom);
-            return insets;
+        root.setBackgroundColor(W.BG);
+        getWindow().setDecorFitsSystemWindows(false);
+        getWindow().setStatusBarColor(0);
+        getWindow().setNavigationBarColor(0);
+        root.setOnApplyWindowInsetsListener((v, in) -> {
+            Insets i = in.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout());
+            v.setPadding(i.left, i.top, i.right, i.bottom);
+            return WindowInsets.CONSUMED;
         });
-        buildDownloadView();
-        buildChatView();
-        buildLoadOverlay();
-        buildSitesPanel();
-        root.addView(downloadView);
-        root.addView(chatView);
-        root.addView(loadOverlay);
-        root.addView(sitesPanel);
         setContentView(root);
-        route();
+        if (Build.VERSION.SDK_INT >= 33) getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
+        history = Chat.loadAll(getFilesDir());
+        if (!history.isEmpty() && System.currentTimeMillis() - history.get(0).updated < 60 * 60000L) chat = history.get(0);
+        if (ModelStore.modelReady(this) && ModelStore.tokenizerReady(this)) showChat(); else showSetup();
+        shared(getIntent());
     }
 
-    @Override
-    protected void onDestroy() {
+    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); shared(i); }
+
+    /** Text shared from another app goes into the message box. */
+    private void shared(Intent i) {
+        String t = i == null || !Intent.ACTION_SEND.equals(i.getAction()) ? null : i.getStringExtra(Intent.EXTRA_TEXT);
+        if (t == null || input == null) return;
+        input.setText(t);
+        input.setSelection(0);
+    }
+
+    @Override protected void onStop() { super.onStop(); chat.save(getFilesDir()); }
+
+    @Override protected void onDestroy() {
         destroyed = true;
-        downloadPolling = false;
-        if (engine != null) engine.stop();
+        ui.removeCallbacksAndMessages(null);
+        engine.stop();
+        work.shutdownNow();
         super.onDestroy();
     }
 
-    @Override
-    public void onBackPressed() {
-        if (sitesPanel != null && sitesPanel.getVisibility() == View.VISIBLE) {
-            sitesPanel.setVisibility(View.GONE);
-            return;
-        }
-        super.onBackPressed();
+    private void back() { if (sheet != null) closeSheet(); else moveTaskToBack(true); }
+
+    @Override @SuppressWarnings("deprecation") public void onBackPressed() { back(); }
+
+    // ------------------------------------------------------------------ setup: model download
+    private void showSetup() {
+        LinearLayout c = w.col();
+        c.setGravity(Gravity.CENTER_VERTICAL);
+        c.setPadding(w.dp(28), w.dp(24), w.dp(28), w.dp(24));
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.ic_mark);
+        c.addView(mark, w.lp(w.dp(112), w.dp(112), -30, 0, 0, 0));
+        c.addView(w.bold("Set up BitNet", 28, W.TEXT));
+        TextView t = w.text("BitNet is a chat model that runs on this phone's NPU. Download it once (1.2 GB) and it works without internet. Web search is optional.", 16, W.DIM);
+        t.setLineSpacing(0, 1.25f);
+        c.addView(t, w.lp(W.MATCH, W.WRAP, 0, 10, 0, 28));
+        setupBar = bar();
+        c.addView(setupBar, w.lp(W.MATCH, w.dp(6)));
+        setupText = w.text("", 14, W.DIM);
+        setupText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        c.addView(setupText, w.lp(W.MATCH, W.WRAP, 0, 12, 0, 20));
+        setupButton = w.button("Download model", true, v -> startDownload());
+        c.addView(setupButton, w.lp(W.MATCH, W.WRAP));
+        ScrollView s = new ScrollView(this);
+        s.setFillViewport(true);
+        s.addView(c);
+        setupScreen = s;
+        root.addView(s);
+        downloadId = ModelStore.findOngoing(this);
+        if (ModelStore.modelReady(this)) fetchTokenizer();
+        else if (downloadId >= 0) { setupButton.setVisibility(View.GONE); pollDownload(); }
+        else { setupBar.setVisibility(View.GONE); setupText.setText("From huggingface.co. Wi-Fi is recommended."); }
     }
 
-    // ------------------------------------------------------------------ helpers
-    private int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-
-    private GradientDrawable roundBg(int color, float radiusDp) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadius(dp(radiusDp));
-        return g;
-    }
-
-    private GradientDrawable roundBgStroke(int color, int stroke, float radiusDp, float strokeDp) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadius(dp(radiusDp));
-        g.setStroke(dp(strokeDp), stroke);
-        return g;
-    }
-
-    private TextView monoText(String text, float sizeSp, int color, boolean bold) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
-        t.setTextColor(color);
-        t.setTypeface(Typeface.create("monospace", bold ? Typeface.BOLD : Typeface.NORMAL));
-        return t;
-    }
-
-    private TextView pillButton(String text, float sizeSp) {
-        TextView t = monoText(text, sizeSp, 0xFFC9CCD1, true);
-        t.setBackground(roundBg(PANEL, 14));
-        t.setPadding(dp(12), dp(7), dp(12), dp(7));
-        t.setClickable(true);
-        t.setGravity(Gravity.CENTER);
-        return t;
-    }
-
-    private LinearLayout.LayoutParams lp(int w, int h) { return new LinearLayout.LayoutParams(w, h); }
-    private LinearLayout.LayoutParams lp(int w, int h, float weight) { return new LinearLayout.LayoutParams(w, h, weight); }
-    private LinearLayout.LayoutParams lpMargins(int w, int h, int l, int t, int r, int b) {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
-        p.setMargins(dp(l), dp(t), dp(r), dp(b));
+    private ProgressBar bar() {
+        ProgressBar p = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        p.setMax(1000);
+        p.setProgressTintList(ColorStateList.valueOf(W.ACCENT));
+        p.setProgressBackgroundTintList(ColorStateList.valueOf(W.LINE));
         return p;
     }
 
-    private void toastStatus(String s) {
-        // brief non-blocking status shown as a toast-free input hint is noisy; ignore
+    private void setupFailed(String why) {
+        setupBar.setVisibility(View.GONE);
+        setupText.setText(why);
+        setupButton.setText("Try again");
+        setupButton.setVisibility(View.VISIBLE);
     }
 
-    // ------------------------------------------------------------------ download view
-    private void buildDownloadView() {
-        downloadView = new LinearLayout(this);
-        downloadView.setOrientation(LinearLayout.VERTICAL);
-        downloadView.setBackgroundColor(BG);
-        downloadView.setPadding(dp(24), dp(8), dp(24), dp(16));
-        downloadView.setGravity(Gravity.CENTER_HORIZONTAL);
-
-        View topSpace = new View(this);
-        downloadView.addView(topSpace, lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.55f));
-
-        TextView title = new TextView(this);
-        title.setText("BitNet b1.58");
-        title.setTextColor(TEXT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
-        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        title.setGravity(Gravity.CENTER);
-        downloadView.addView(title);
-
-        TextView sub = monoText("2B4T  ·  MEDIATEK NPU 990  ·  OFFLINE", 10.5f, DIM, false);
-        sub.setLetterSpacing(0.12f);
-        sub.setGravity(Gravity.CENTER);
-        downloadView.addView(sub, lpMargins(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0));
-
-        View mid = new View(this);
-        downloadView.addView(mid, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(26)));
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundBgStroke(PANEL2, LINE, 18, 1));
-        card.setPadding(dp(18), dp(18), dp(18), dp(18));
-
-        TextView ct = new TextView(this);
-        ct.setText("Microsoft BitNet b1.58 2B-4T");
-        ct.setTextColor(TEXT);
-        ct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        ct.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        card.addView(ct);
-
-        TextView cs = new TextView(this);
-        cs.setText("1.58-bit ternary model · 30 layers · 2.4B parameters\nmodel.safetensors 1.18 GB + tokenizer, from huggingface.co");
-        cs.setTextColor(DIM);
-        cs.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        cs.setLineSpacing(0, 1.25f);
-        card.addView(cs, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
-
-        dlProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        dlProgress.setMax(1000);
-        dlProgress.setProgress(0);
-        dlProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(TEXT));
-        dlProgress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(LINE));
-        card.addView(dlProgress, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, dp(6), 0, 18, 0, 0));
-
-        tvDlStatus = monoText("Preparing…", 11.5f, 0xFFC9CCD1, false);
-        tvDlStatus.setLineSpacing(0, 1.25f);
-        card.addView(tvDlStatus, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
-
-        btnDownload = monoText("DOWNLOAD MODEL", 12.5f, BG, true);
-        btnDownload.setBackground(roundBg(TEXT, 22));
-        btnDownload.setPadding(dp(14), dp(13), dp(14), dp(13));
-        btnDownload.setGravity(Gravity.CENTER);
-        btnDownload.setClickable(true);
-        btnDownload.setLetterSpacing(0.06f);
-        btnDownload.setOnClickListener(v -> onDownloadButton());
-        card.addView(btnDownload, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0));
-
-        tvTokStatus = monoText("", 10.5f, FAINT, false);
-        card.addView(tvTokStatus, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
-
-        downloadView.addView(card, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView foot = new TextView(this);
-        foot.setText("Downloads directly from huggingface.co over the network. After this one-time download, BitNet runs fully offline on the NPU.");
-        foot.setTextColor(FAINT);
-        foot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        foot.setGravity(Gravity.CENTER);
-        foot.setLineSpacing(0, 1.25f);
-        downloadView.addView(foot, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 6, 16, 6, 0));
-
-        View bottomSpace = new View(this);
-        downloadView.addView(bottomSpace, lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.45f));
-    }
-
-    private SharedPreferences prefs() { return getSharedPreferences(PREFS, MODE_PRIVATE); }
-
-    private void route() {
-        boolean m = ModelStore.modelReady(this);
-        boolean t = ModelStore.tokenizerReady(this);
-        if (m && t) {
-            showChat();
-        } else {
-            showDownloadView();
-            if (m && !t) {
-                startTokenizerDownload();
-            } else {
-                resumeDownloadIfAny();
-            }
-        }
-    }
-
-    private void showDownloadView() {
-        downloadView.setVisibility(View.VISIBLE);
-        chatView.setVisibility(View.GONE);
-    }
-
-    private void showChat() {
-        if (started) { downloadView.setVisibility(View.GONE); chatView.setVisibility(View.VISIBLE); return; }
-        started = true;
-        downloadView.setVisibility(View.GONE);
-        chatView.setVisibility(View.VISIBLE);
-        initTokenizerAndEngine();
-    }
-
-    private void resumeDownloadIfAny() {
-        SharedPreferences p = prefs();
-        long id = ModelStore.findOngoing(this);
-        if (id >= 0) {
-            downloadId = id;
-            p.edit().putLong(PREF_DL_ID, id).apply();
-            if (!downloadPolling) { downloadPolling = true; lastBytes = 0; lastTime = 0; ui.post(downloadTick); }
-            return;
-        }
-        long prefId = p.getLong(PREF_DL_ID, -1);
-        if (prefId >= 0) {
-            long[] q = ModelStore.queryDownload(this, prefId);
-            if (q != null && q[2] == DownloadManager.STATUS_FAILED) {
-                tvDlStatus.setText("Download interrupted (" + ModelStore.humanBytes(q[0]) + " of 1.10 GB). Tap retry to start again.");
-                btnDownload.setText("RETRY DOWNLOAD");
-                btnDownload.setVisibility(View.VISIBLE);
-                dlProgress.setProgress((int) Math.min(1000, q[0] * 1000 / ModelStore.MODEL_BYTES));
-                return;
-            }
-        }
-        tvDlStatus.setText("Not downloaded yet. 1.18 GB from huggingface.co.");
-        btnDownload.setText("DOWNLOAD MODEL");
-        btnDownload.setVisibility(View.VISIBLE);
-    }
-
-    private void onDownloadButton() {
-        if (ModelStore.modelReady(this)) {
-            startTokenizerDownload();
-            return;
-        }
-        btnDownload.setVisibility(View.GONE);
-        tvDlStatus.setText("Starting download…");
-        File f = ModelStore.modelFile(this);
-        try { if (f.exists()) f.delete(); } catch (Throwable ignored) {}
-        long id = ModelStore.startModelDownload(this);
-        if (id < 0) {
-            tvDlStatus.setText("Could not start the system downloader.");
-            btnDownload.setVisibility(View.VISIBLE);
-            return;
-        }
-        downloadId = id;
-        prefs().edit().putLong(PREF_DL_ID, id).apply();
-        lastBytes = 0;
+    private void startDownload() {
+        if (ModelStore.modelReady(this)) { fetchTokenizer(); return; }
+        if (getExternalFilesDir(null).getUsableSpace() < 2_600_000_000L) { setupFailed("Not enough storage. BitNet needs about 2.5 GB free."); return; }
+        downloadId = ModelStore.startModelDownload(this);
+        if (downloadId < 0) { setupFailed("The system downloader did not start. Check that Downloads is enabled in system settings."); return; }
+        setupButton.setVisibility(View.GONE);
+        setupBar.setVisibility(View.VISIBLE);
+        setupText.setText("Starting…");
         lastTime = 0;
-        downloadPolling = true;
-        ui.removeCallbacks(downloadTick);
-        ui.post(downloadTick);
+        speed = 0;
+        pollDownload();
     }
 
-    private void pollDownloadOnce() {
-        if (downloadId < 0) return;
+    private void pollDownload() {
+        if (destroyed) return;
         long[] q = ModelStore.queryDownload(this, downloadId);
-        if (q == null) return;
-        long bytes = q[0], total = q[1], status = q[2];
-        if (total <= 0) total = ModelStore.MODEL_BYTES;
-        long now = SystemClock.uptimeMillis();
-        if (status == DownloadManager.STATUS_RUNNING || status == DownloadManager.STATUS_PENDING || status == DownloadManager.STATUS_PAUSED) {
-            long dt = now - lastTime;
-            long speed = dt > 300 ? Math.max(0, (bytes - lastBytes) * 1000 / dt) : 0;
-            if (dt > 300) { lastBytes = bytes; lastTime = now; }
-            if (lastTime == 0) { lastBytes = bytes; lastTime = now; }
-            int prog = (int) Math.min(1000, bytes * 1000 / total);
-            dlProgress.setProgress(prog);
-            String eta = "";
-            if (speed > 8000) {
-                long left = (total - bytes) / speed;
-                eta = " · " + (left >= 60 ? (left / 60) + "m " + (left % 60) + "s" : left + "s") + " left";
-            }
-            String s = (status == DownloadManager.STATUS_PAUSED ? "Paused · " : "") + ModelStore.humanBytes(bytes) + " / " + ModelStore.humanBytes(total)
-                    + " · " + ModelStore.humanBytes(speed) + "/s" + eta;
-            tvDlStatus.setText(s);
-            btnDownload.setVisibility(View.GONE);
-        } else if (status == DownloadManager.STATUS_SUCCESSFUL) {
-            downloadPolling = false;
-            dlProgress.setProgress(1000);
-            tvDlStatus.setText("Download finished · verifying…");
-            ui.postDelayed(this::afterModelDownload, 250);
-        } else if (status == DownloadManager.STATUS_FAILED) {
-            downloadPolling = false;
-            tvDlStatus.setText("Download failed after " + ModelStore.humanBytes(bytes) + ". Tap retry.");
-            btnDownload.setText("RETRY DOWNLOAD");
-            btnDownload.setVisibility(View.VISIBLE);
-        }
-    }
-
-    private void afterModelDownload() {
-        File mf = ModelStore.modelFile(this);
-        if (!ModelStore.modelReady(this)) {
-            tvDlStatus.setText("Downloaded file is incomplete (" + ModelStore.humanBytes(mf.length()) + "). Tap retry.");
-            btnDownload.setText("RETRY DOWNLOAD");
-            btnDownload.setVisibility(View.VISIBLE);
-            try { mf.delete(); } catch (Throwable ignored) {}
+        if (q == null) { setupFailed("The download was cancelled."); return; }
+        if (q[2] == DownloadManager.STATUS_SUCCESSFUL) {
+            if (ModelStore.modelReady(this)) fetchTokenizer(); else setupFailed("The downloaded file is incomplete.");
             return;
         }
-        btnDownload.setVisibility(View.GONE);
-        startTokenizerDownload();
+        if (q[2] == DownloadManager.STATUS_FAILED) { setupFailed("The download failed after " + ModelStore.humanBytes(q[0]) + "."); return; }
+        long now = SystemClock.uptimeMillis();
+        if (lastTime > 0 && now > lastTime) speed = speed * 0.8 + 0.2 * (q[0] - lastBytes) * 1000.0 / (now - lastTime);
+        lastTime = now;
+        lastBytes = q[0];
+        setupBar.setVisibility(View.VISIBLE);
+        setupBar.setProgress((int) (q[0] * 1000 / ModelStore.MODEL_BYTES));
+        long left = speed > 20000 ? (long) ((ModelStore.MODEL_BYTES - q[0]) / speed) : -1;
+        setupText.setText(q[2] == DownloadManager.STATUS_PAUSED ? "Waiting for a connection · " + ModelStore.humanBytes(q[0]) + " done"
+                : ModelStore.humanBytes(q[0]) + " of " + ModelStore.humanBytes(ModelStore.MODEL_BYTES) + (left < 0 ? "" : left >= 60 ? " · about " + (left / 60 + 1) + " min left" : " · less than a minute left"));
+        ui.postDelayed(this::pollDownload, 700);
     }
 
-    private void startTokenizerDownload() {
-        if (tokenizerDlRunning) return;
-        if (ModelStore.tokenizerReady(this)) { route(); return; }
-        tokenizerDlRunning = true;
-        btnDownload.setVisibility(View.GONE);
-        tvDlStatus.setText("Model ready (" + ModelStore.humanBytes(ModelStore.MODEL_BYTES) + ") · fetching tokenizer…");
-        tvTokStatus.setText("tokenizer: downloading…");
-        new Thread(() -> {
-            String err = null;
+    private void fetchTokenizer() {
+        setupButton.setVisibility(View.GONE);
+        setupText.setText("Finishing…");
+        work.execute(() -> {
             try {
                 ModelStore.downloadTokenizerFiles(this);
-            } catch (Throwable t) {
-                err = t.getMessage() == null ? t.toString() : t.getMessage();
-            }
-            final String e = err;
-            ui.post(() -> {
-                tokenizerDlRunning = false;
-                if (ModelStore.tokenizerReady(this)) {
-                    tvTokStatus.setText("tokenizer: ready");
-                    route();
-                } else {
-                    tvTokStatus.setText("tokenizer: failed");
-                    tvDlStatus.setText("Could not download tokenizer files" + (e != null ? " (" + e + ")" : "") + ". Check connection and tap retry.");
-                    btnDownload.setText("RETRY TOKENIZER");
-                    btnDownload.setVisibility(View.VISIBLE);
-                }
-            });
-        }, "tok-dl").start();
+                ui.post(() -> { root.removeView(setupScreen); setupScreen = null; showChat(); });
+            } catch (Exception e) { ui.post(() -> setupFailed("Could not finish the download: " + Tools.reason(e))); }
+        });
     }
 
-    // ------------------------------------------------------------------ chat view
-    private void buildChatView() {
-        chatView = new LinearLayout(this);
-        chatView.setOrientation(LinearLayout.VERTICAL);
-        chatView.setBackgroundColor(BG);
+    // ------------------------------------------------------------------ chat screen
+    private void showChat() {
+        LinearLayout c = w.col();
+        LinearLayout h = w.row();
+        h.setPadding(w.dp(4), w.dp(4), w.dp(4), w.dp(4));
+        h.addView(w.icon(R.drawable.ic_menu, "Chats and settings", W.TEXT, v -> openDrawer()), w.lp(w.dp(48), w.dp(48)));
+        LinearLayout t = w.col();
+        t.addView(w.bold("BitNet", 18, W.TEXT));
+        status = w.line(w.text("Starting…", 13, W.DIM));
+        t.addView(status);
+        t.setOnClickListener(v -> { if (state == State.FAILED) startEngine(); });
+        h.addView(t, w.lp(0, W.WRAP, 1));
+        ((LinearLayout.LayoutParams) t.getLayoutParams()).setMarginStart(w.dp(8));
+        sources = w.icon(R.drawable.ic_globe, "Web pages used in this chat", W.TEXT, v -> openSources());
+        h.addView(sources, w.lp(w.dp(48), w.dp(48)));
+        h.addView(w.icon(R.drawable.ic_add, "New chat", W.TEXT, v -> openChat(new Chat())), w.lp(w.dp(48), w.dp(48)));
+        c.addView(h);
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(16), 0, dp(12), 0);
+        prepCard = w.col();
+        prepCard.setBackground(w.round(W.PANEL, 16));
+        prepCard.setPadding(w.dp(16), w.dp(14), w.dp(16), w.dp(16));
+        prepTitle = w.bold("", 15, W.TEXT);
+        prepCard.addView(prepTitle);
+        prepText = w.text("", 14, W.DIM);
+        prepText.setLineSpacing(0, 1.2f);
+        prepCard.addView(prepText, w.lp(W.MATCH, W.WRAP, 0, 4, 0, 12));
+        prepBar = bar();
+        prepCard.addView(prepBar, w.lp(W.MATCH, w.dp(6)));
+        prepCard.setVisibility(View.GONE);
+        c.addView(prepCard, w.lp(W.MATCH, W.WRAP, 12, 4, 12, 4));
 
-        TextView title = monoText("BITNET", 15f, TEXT, true);
-        title.setLetterSpacing(0.16f);
-        bar.addView(title);
+        chatArea = new FrameLayout(this);
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        messages = w.col();
+        messages.setPadding(w.dp(18), w.dp(8), w.dp(18), w.dp(20));
+        scroll.addView(messages);
+        scroll.setOnScrollChangeListener((v, x, y, ox, oy) -> {
+            boolean bottom = y + scroll.getHeight() >= messages.getHeight() - w.dp(48);
+            if (bottom || y < oy) atBottom = bottom; // growing text alone never unpins
+            jump.setVisibility(atBottom || messages.getHeight() <= scroll.getHeight() ? View.GONE : View.VISIBLE);
+        });
+        messages.addOnLayoutChangeListener((v, l, tp, r, bt, ol, ot, or, ob) -> { if (atBottom && bt != ob) scroll.post(this::toBottom); });
+        scroll.addOnLayoutChangeListener((v, l, tp, r, bt, ol, ot, or, ob) -> { if (atBottom && bt != ob) scroll.post(this::toBottom); });
+        chatArea.addView(scroll);
+        jump = w.icon(R.drawable.ic_down, "Go to the newest message", W.TEXT, v -> { atBottom = true; scroll.smoothScrollTo(0, messages.getHeight()); });
+        jump.setBackground(w.press(w.outline(W.RAISED, W.LINE, 24), 24));
+        jump.setVisibility(View.GONE);
+        FrameLayout.LayoutParams jp = new FrameLayout.LayoutParams(w.dp(48), w.dp(48), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        jp.bottomMargin = w.dp(10);
+        chatArea.addView(jump, jp);
+        c.addView(chatArea, w.lp(W.MATCH, 0, 1));
 
-        tvNpu = monoText("LOADING", 8.5f, YELLOW, true);
-        tvNpu.setBackground(roundBg(YELLOW_BG, 9));
-        tvNpu.setPadding(dp(8), dp(4), dp(8), dp(4));
-        tvNpu.setLetterSpacing(0.08f);
-        bar.addView(tvNpu, lpMargins(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 10, 0, 0, 0));
-
-        View sp = new View(this);
-        bar.addView(sp, lp(0, 1, 1f));
-
-        tvRate = monoText("", 11.5f, ACCENT, false);
-        tvRate.setSingleLine(true);
-        tvRate.setMaxLines(1);
-        tvRate.setEllipsize(TextUtils.TruncateAt.END);
-        bar.addView(tvRate, lpMargins(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 8, 0));
-
-        tvSites = pillButton("SITES", 10f);
-        tvSites.setOnClickListener(v -> showSites());
-        bar.addView(tvSites);
-
-        tvNew = pillButton("NEW", 10f);
-        tvNew.setOnClickListener(v -> onNewChat());
-        bar.addView(tvNew, lpMargins(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 6, 0, 0, 0));
-
-        chatView.addView(bar, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
-
-        View div = new View(this);
-        div.setBackgroundColor(LINE);
-        chatView.addView(div, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        chatScroll = new ScrollView(this);
-        chatScroll.setFillViewport(true);
-        chatScroll.setVerticalScrollBarEnabled(false);
-        chatScroll.setClipToPadding(false);
-        msgContainer = new LinearLayout(this);
-        msgContainer.setOrientation(LinearLayout.VERTICAL);
-        msgContainer.setPadding(dp(14), dp(10), dp(14), dp(12));
-        chatScroll.addView(msgContainer);
-        chatView.addView(chatScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        View div2 = new View(this);
-        div2.setBackgroundColor(LINE);
-        chatView.addView(div2, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        LinearLayout inputRow = new LinearLayout(this);
-        inputRow.setOrientation(LinearLayout.HORIZONTAL);
-        inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        inputRow.setPadding(dp(10), dp(8), dp(10), dp(8));
-
+        LinearLayout box = w.col();
+        box.setBackground(w.round(W.PANEL, 24));
+        box.setPadding(w.dp(6), w.dp(4), w.dp(6), w.dp(6));
         input = new EditText(this);
-        input.setHint("Message BitNet…");
-        input.setHintTextColor(FAINT);
-        input.setTextColor(TEXT);
-        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        input.setBackground(roundBg(PANEL, 22));
-        input.setPadding(dp(16), dp(11), dp(16), dp(11));
-        input.setMaxLines(5);
-        input.setSingleLine(false);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        input.setEnabled(false);
-        inputRow.addView(input, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        btnSend = monoText("SEND", 12f, BG, true);
-        btnSend.setBackground(roundBg(TEXT, 22));
-        btnSend.setPadding(dp(18), dp(13), dp(18), dp(13));
-        btnSend.setGravity(Gravity.CENTER);
-        btnSend.setClickable(true);
-        btnSend.setLetterSpacing(0.06f);
-        btnSend.setOnClickListener(v -> onSendClicked());
-        inputRow.addView(btnSend, lpMargins(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 8, 0, 0, 0));
-
-        chatView.addView(inputRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        showWelcome();
-        chatView.setVisibility(View.GONE);
+        input.setHint("Message BitNet");
+        input.setHintTextColor(W.FAINT);
+        input.setTextColor(W.TEXT);
+        input.setTextSize(16);
+        input.setBackground(null);
+        input.setMaxLines(7);
+        input.setMinHeight(w.dp(48));
+        input.setGravity(Gravity.CENTER_VERTICAL);
+        input.setPadding(w.dp(14), w.dp(8), w.dp(14), w.dp(4));
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
+        input.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable e) { refreshSend(); }
+        });
+        box.addView(input, w.lp(W.MATCH, W.WRAP));
+        LinearLayout row = w.row();
+        toolsChip = w.text("", 14, W.DIM);
+        toolsChip.setGravity(Gravity.CENTER_VERTICAL);
+        toolsChip.setMinHeight(w.dp(48));
+        toolsChip.setPadding(w.dp(14), 0, w.dp(16), 0);
+        toolsChip.setCompoundDrawablePadding(w.dp(8));
+        toolsChip.setBackground(w.press(null, 24));
+        toolsChip.setOnClickListener(v -> {
+            prefs.edit().putBoolean("tools", !toolsOn()).apply();
+            refreshTools();
+            applySettings();
+        });
+        row.addView(toolsChip);
+        row.addView(new View(this), w.lp(0, 1, 1));
+        send = w.icon(R.drawable.ic_up, "Send", 0xFF0B1220, v -> { if (live != null) stopAnswer(); else submit(); });
+        row.addView(send, w.lp(w.dp(48), w.dp(48)));
+        box.addView(row);
+        c.addView(box, w.lp(W.MATCH, W.WRAP, 10, 4, 10, 10));
+        chatScreen = c;
+        root.addView(c);
+        refreshTools();
+        render();
+        if (!started) { started = true; startEngine(); }
     }
 
-    private void showWelcome() {
-        welcomeView = new TextView(this);
-        welcomeView.setText("BitNet b1.58 2B4T, running locally on the NPU.\n\nAsk a question, or give it something to search, read or compute.");
-        welcomeView.setTextColor(DIM);
-        welcomeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        welcomeView.setLineSpacing(0, 1.35f);
-        welcomeView.setGravity(Gravity.CENTER);
-        welcomeView.setPadding(dp(12), dp(64), dp(12), dp(12));
-        msgContainer.addView(welcomeView);
-        refreshWelcomeDiag();
+    private boolean toolsOn() { return prefs.getBoolean("tools", true); }
+
+    private void refreshTools() {
+        boolean on = toolsOn();
+        toolsChip.setText(on ? "Web and code on" : "Web and code off");
+        toolsChip.setTextColor(on ? W.ACCENT : W.DIM);
+        android.graphics.drawable.Drawable d = getDrawable(R.drawable.ic_globe).mutate();
+        d.setTint(on ? W.ACCENT : W.DIM);
+        d.setBounds(0, 0, w.dp(20), w.dp(20));
+        toolsChip.setCompoundDrawablesRelative(d, null, null, null);
+        toolsChip.setContentDescription(on ? "Web search and code are on. Tap to turn off" : "Web search and code are off. Tap to turn on");
     }
 
-    private void refreshWelcomeDiag() {
-        if (welcomeView == null) return;
-        String base = "BitNet b1.58 2B4T, running locally on the NPU.\n\nAsk a question, or give it something to search, read or compute.";
-        String d = diagText.toString();
-        welcomeView.setText(d.isEmpty() ? base : base + "\n\n" + d);
+    private void refreshSend() {
+        boolean busy = live != null, can = busy || input.getText().toString().trim().length() > 0;
+        send.setImageResource(busy ? R.drawable.ic_stop : R.drawable.ic_up);
+        send.setContentDescription(busy ? "Stop" : "Send");
+        send.setTooltipText(busy ? "Stop" : "Send");
+        send.setEnabled(can);
+        send.setImageTintList(ColorStateList.valueOf(busy ? W.TEXT : can ? 0xFF0B1220 : W.FAINT));
+        send.setBackground(w.press(w.round(busy || !can ? W.RAISED : W.ACCENT, 24), 24));
     }
 
-    private void removeWelcome() {
-        if (welcomeView != null) {
-            msgContainer.removeView(welcomeView);
-            welcomeView = null;
+    private void toBottom() { scroll.scrollTo(0, messages.getHeight()); }
+
+    /** Rebuilds the message list; streaming goes through refreshLive instead. */
+    private void render() {
+        messages.removeAllViews();
+        liveView = null;
+        int n = chat.messages.size();
+        for (int i = 0; i < n; i++) {
+            Chat.Message m = chat.messages.get(i);
+            if (m.user) addUser(m);
+            else {
+                MessageView v = new MessageView(w, m, this);
+                v.update(i == n - 1, showStats(), waitText());
+                messages.addView(v, w.lp(W.MATCH, W.WRAP, 0, 10, 0, 6));
+                if (m == live) liveView = v;
+            }
         }
+        if (n == 0) addEmpty();
+        atBottom = true;
+        jump.setVisibility(View.GONE);
+        sources.setVisibility(chat.sites().isEmpty() ? View.GONE : View.VISIBLE);
+        refreshSend();
     }
 
-    private void scrollToBottom() {
-        if (chatScroll == null) return;
-        chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
-    }
-
-    private void setSendMode(boolean busy) {
-        if (busy) {
-            btnSend.setText("STOP");
-            btnSend.setTextColor(RED);
-            btnSend.setBackground(roundBg(RED_BG, 22));
-        } else {
-            btnSend.setText("SEND");
-            btnSend.setTextColor(BG);
-            btnSend.setBackground(roundBg(TEXT, 22));
+    private void addEmpty() {
+        LinearLayout e = w.col();
+        e.setGravity(Gravity.CENTER_VERTICAL);
+        e.addView(w.bold("What can I help with?", 25, W.TEXT));
+        TextView s = w.text("Runs on this phone. Your chats stay here.", 15, W.DIM);
+        e.addView(s, w.lp(W.MATCH, W.WRAP, 0, 6, 0, 18));
+        for (String[] x : IDEAS) {
+            LinearLayout r = w.col();
+            r.setPadding(w.dp(16), w.dp(12), w.dp(16), w.dp(12));
+            r.addView(w.bold(x[0], 15, W.TEXT));
+            r.addView(w.text(x[1], 14, W.DIM));
+            r.setBackground(w.press(w.outline(0, W.LINE, 16), 16));
+            r.setOnClickListener(v -> { input.setText(x[1]); input.setSelection(x[1].length()); input.requestFocus(); getSystemService(InputMethodManager.class).showSoftInput(input, 0); });
+            e.addView(r, w.lp(W.MATCH, W.WRAP, 0, 0, 0, 10));
         }
+        empty = e;
+        messages.addView(e, w.lp(W.MATCH, W.MATCH));
     }
 
-    private void onSendClicked() {
-        if (harness == null) return;
-        if (harness.isBusy()) {
-            harness.cancel();
-            return;
-        }
-        if (!engineReady) return;
-        String text = input.getText().toString().trim();
-        if (text.isEmpty()) return;
+    private void addUser(Chat.Message m) {
+        LinearLayout r = w.row();
+        r.setGravity(Gravity.END);
+        TextView t = w.text(m.text, 16, W.TEXT);
+        t.setLineSpacing(0, 1.18f);
+        t.setBackground(w.press(w.round(W.RAISED, 20), 20));
+        t.setPadding(w.dp(16), w.dp(11), w.dp(16), w.dp(11));
+        t.setOnLongClickListener(v -> { userMenu(t, m); return true; });
+        r.addView(t);
+        r.setPadding(w.dp(48), 0, 0, 0);
+        messages.addView(r, w.lp(W.MATCH, W.WRAP, 0, 12, 0, 6));
+    }
+
+    private void userMenu(View at, Chat.Message m) {
+        PopupMenu p = new PopupMenu(this, at, Gravity.END);
+        p.getMenu().add("Copy");
+        if (live == null) p.getMenu().add("Edit and resend");
+        p.setOnMenuItemClickListener(i -> {
+            if (i.getTitle().equals("Copy")) copy(m.text);
+            else {
+                int k = chat.messages.indexOf(m);
+                if (k < 0 || live != null) return true;
+                chat.messages.subList(k, chat.messages.size()).clear();
+                if (chat.messages.isEmpty()) Chat.delete(getFilesDir(), chat.id);
+                input.setText(m.text);
+                input.setSelection(m.text.length());
+                render();
+            }
+            return true;
+        });
+        p.show();
+    }
+
+    // ------------------------------------------------------------------ sending
+    private void submit() {
+        String t = input.getText().toString().trim();
+        if (t.isEmpty() || live != null) return;
         input.setText("");
-        removeWelcome();
-        addUserMessage(text);
-        setSendMode(true);
-        tokTimes.clear();
-        tvRate.setText("");
-        turnStartMs = SystemClock.uptimeMillis();
-        ttftMs = -1;
-        harness.sendUser(text);
-        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-        if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+        send.performHapticFeedback(HapticFeedbackConstants.CONFIRM);
+        Chat.Message u = new Chat.Message(true);
+        u.text = t;
+        chat.messages.add(u);
+        ask();
     }
 
-    private void addUserMessage(String text) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.END);
-        TextView bubble = new TextView(this);
-        bubble.setText(text);
-        bubble.setTextColor(TEXT);
-        bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        bubble.setLineSpacing(0, 1.3f);
-        bubble.setBackground(roundBg(0xFF1E2126, 18));
-        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
-        bubble.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
-        row.addView(bubble);
-        msgContainer.addView(row, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0));
-        scrollToBottom();
+    private void ask() {
+        live = new Chat.Message(false);
+        live.running = true;
+        chat.messages.add(live);
+        chat.updated = System.currentTimeMillis();
+        if (!history.contains(chat)) history.add(0, chat);
+        render();
+        queued = state != State.READY;
+        if (state == State.FAILED) startEngine();
+        if (!queued) begin();
+        keepAwake();
     }
 
-    private void onNewChat() {
-        if (harness == null) return;
-        if (harness.isBusy()) return;
-        harness.resetState();
-        msgContainer.removeAllViews();
-        welcomeView = null;
-        showWelcome();
-        curMsg = null;
-        tokTimes.clear();
-        tvRate.setText("");
-        sitesPanel.setVisibility(View.GONE);
+    private void begin() {
+        queued = false;
+        final Chat c = chat;
+        final Chat.Message m = live;
+        work.execute(() -> { harness.setChat(c, false); harness.answer(m); });
+        refreshStatus();
     }
 
-    // ------------------------------------------------------------------ harness UI callbacks (any thread -> main)
-    private void updateReasonLabel(boolean expanded) {
-        if (tvReasonLabel == null) return;
-        tvReasonLabel.setText(expanded ? "REASONING  ▾" : "REASONING  ▸");
+    private void stopAnswer() {
+        if (queued) { live.stopped = true; queued = false; onFinished(live); return; }
+        work.execute(() -> harness.stop());
     }
 
-    @Override public void onAssistantStart() {
+    @Override public void retry() {
+        if (live != null || chat.messages.isEmpty()) return;
+        chat.messages.remove(chat.messages.size() - 1);
+        ask();
+    }
+
+    @Override public void copy(String text) {
+        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("BitNet", text));
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show(); // newer versions show it themselves
+    }
+
+    @Override public void open(String url) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Exception e) { Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show(); }
+    }
+
+    private boolean showStats() { return prefs.getBoolean("stats", true); }
+
+    private String waitText() { return queued || state != State.READY ? "Your message is queued. It is answered as soon as BitNet is ready." : "Thinking…"; }
+
+    private void keepAwake() {
+        if (live != null || state == State.COMPILING) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    // ------------------------------------------------------------------ harness callbacks (background thread)
+    @Override public void onUpdate() {
+        if (updatePosted) return;
+        updatePosted = true;
+        ui.postDelayed(this::refreshLive, 50);
+    }
+
+    private void refreshLive() {
+        updatePosted = false;
+        if (live == null || liveView == null) return;
+        liveView.update(true, showStats(), waitText());
+        refreshStatus();
+        if (sources.getVisibility() != View.VISIBLE && !chat.sites().isEmpty()) sources.setVisibility(View.VISIBLE);
+    }
+
+    @Override public void onFinished(Chat.Message m) {
         ui.post(() -> {
-            curReasoning = "";
-            curAnswer = "";
-            reasonTouched = false;
-            curMsg = new LinearLayout(this);
-            curMsg.setOrientation(LinearLayout.VERTICAL);
-            curMsg.setLayoutParams(lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 18, 0, 0));
-
-            tvReasonLabel = monoText("REASONING  ▾", 9f, 0xFF7A8088, true);
-            tvReasonLabel.setLetterSpacing(0.1f);
-            tvReasonLabel.setPadding(dp(2), dp(2), dp(2), dp(4));
-            tvReasonLabel.setClickable(true);
-            tvReasonLabel.setOnClickListener(v -> {
-                if (tvReason == null) return;
-                reasonTouched = true;
-                boolean vis = tvReason.getVisibility() == View.VISIBLE;
-                tvReason.setVisibility(vis ? View.GONE : View.VISIBLE);
-                updateReasonLabel(!vis);
-            });
-            tvReasonLabel.setVisibility(View.GONE);
-            curMsg.addView(tvReasonLabel);
-
-            tvReason = monoText("", 11.5f, DIM, false);
-            tvReason.setBackground(roundBg(PANEL2, 10));
-            tvReason.setPadding(dp(10), dp(9), dp(10), dp(9));
-            tvReason.setLineSpacing(0, 1.18f);
-            tvReason.setVisibility(View.GONE);
-            curMsg.addView(tvReason);
-
-            toolsBox = new LinearLayout(this);
-            toolsBox.setOrientation(LinearLayout.VERTICAL);
-            curMsg.addView(toolsBox);
-
-            tvAnswer = new TextView(this);
-            tvAnswer.setTextColor(TEXT);
-            tvAnswer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            tvAnswer.setLineSpacing(0, 1.35f);
-            curMsg.addView(tvAnswer, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 2, 0, 0));
-
-            tvFooter = monoText("", 9.5f, FAINT, false);
-            curMsg.addView(tvFooter, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
-
-            msgContainer.addView(curMsg);
-            scrollToBottom();
+            m.running = false;
+            if (live != m) return;
+            MessageView v = liveView;
+            live = null;
+            liveView = null;
+            if (v != null) v.update(true, showStats(), "");
+            chat.save(getFilesDir());
+            refreshSend();
+            refreshStatus();
+            keepAwake();
         });
     }
 
-    private void collapseReasoning() {
-        if (tvReason == null) return;
-        if (tvReason.getVisibility() == View.VISIBLE) {
-            tvReason.setVisibility(View.GONE);
-            updateReasonLabel(false);
-        }
-    }
-
-    @Override public void onReasoning(String reasoning, boolean closed) {
-        ui.post(() -> {
-            if (tvReason == null) return;
-            curReasoning = reasoning == null ? "" : reasoning;
-            if (!curReasoning.trim().isEmpty() || closed) {
-                tvReasonLabel.setVisibility(View.VISIBLE);
-                tvReason.setText(curReasoning.trim());
-                if (closed && !curAnswer.trim().isEmpty()) {
-                    if (!reasonTouched) collapseReasoning();
-                } else if (!reasonTouched) {
-                    if (tvReason.getVisibility() != View.VISIBLE) {
-                        tvReason.setVisibility(View.VISIBLE);
-                        updateReasonLabel(true);
-                    }
-                }
-            }
-            scrollToBottom();
-        });
-    }
-
-    @Override public void onAnswer(String answer) {
-        ui.post(() -> {
-            if (tvAnswer == null) return;
-            curAnswer = answer == null ? "" : answer;
-            tvAnswer.setText(curAnswer);
-            if (!curReasoning.trim().isEmpty() && !curAnswer.trim().isEmpty() && !reasonTouched) collapseReasoning();
-            scrollToBottom();
-        });
-    }
-
-    @Override public void onTool(String name, String args, String result, boolean running) {
-        ui.post(() -> {
-            if (toolsBox == null) return;
-            if (running) {
-                LinearLayout card = new LinearLayout(this);
-                card.setOrientation(LinearLayout.VERTICAL);
-                card.setBackground(roundBgStroke(PANEL2, LINE, 10, 1));
-                card.setPadding(dp(10), dp(8), dp(10), dp(8));
-                LinearLayout head = new LinearLayout(this);
-                head.setOrientation(LinearLayout.HORIZONTAL);
-                head.setGravity(Gravity.CENTER_VERTICAL);
-                TextView label = monoText("TOOL · " + name, 9f, ACCENT, true);
-                label.setLetterSpacing(0.08f);
-                head.addView(label);
-                View sp = new View(this);
-                head.addView(sp, lp(0, 1, 1f));
-                curToolStatus = monoText("running…", 9f, YELLOW, false);
-                head.addView(curToolStatus);
-                card.addView(head);
-                TextView tvArgs = monoText(args == null ? "" : args, 10f, DIM, false);
-                tvArgs.setMaxLines(2);
-                tvArgs.setEllipsize(TextUtils.TruncateAt.END);
-                card.addView(tvArgs, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
-                curToolResult = monoText("", 10f, 0xFFC9CCD1, false);
-                curToolResult.setLineSpacing(0, 1.15f);
-                curToolResult.setVisibility(View.GONE);
-                card.addView(curToolResult, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
-                toolsBox.addView(card, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
-            } else {
-                if (curToolStatus != null) {
-                    curToolStatus.setText("done");
-                    curToolStatus.setTextColor(GREEN);
-                }
-                if (curToolResult != null && result != null) {
-                    String r = result.trim();
-                    if (r.length() > 900) r = r.substring(0, 900) + "\n…[truncated in view]";
-                    curToolResult.setText(r);
-                    curToolResult.setVisibility(View.VISIBLE);
-                }
-            }
-            scrollToBottom();
-        });
-    }
-
-    @Override public void onTok(int n, double dtMs) {
-        ui.post(() -> {
-            long now = SystemClock.uptimeMillis();
-            if (ttftMs < 0 && turnStartMs > 0) ttftMs = now - turnStartMs;
-            tokTimes.addLast(now);
-            while (tokTimes.size() > 24) tokTimes.removeFirst();
-            double rate = 0;
-            if (tokTimes.size() >= 2) {
-                long span = now - tokTimes.peekFirst();
-                if (span > 0) rate = (tokTimes.size() - 1) * 1000.0 / span;
-            }
-            if (rate > 0) lastRateText = String.format(Locale.US, "%.1f tok/s", rate);
-            tvRate.setText(lastRateText);
-            if (curMsg != null && tvFooter != null) {
-                tvFooter.setText(n + " tok" + (lastRateText.isEmpty() ? "" : " · " + lastRateText + " generating"));
-            }
-        });
-    }
-
-    @Override public void onTurnDone(int tokens, double tokPerSec, int rounds) {
-        ui.post(() -> {
-            setSendMode(false);
-            lastRateText = String.format(Locale.US, "%.1f tok/s", tokPerSec);
-            tvRate.setText(lastRateText);
-            if (tvFooter != null) {
-                int steps = rounds + 1;
-                String dbg = harness != null ? " · " + harness.debugPromptInfo() : "";
-                String pf = lastPerf.isEmpty() ? "" : " · " + lastPerf;
-                String tt = (ttftMs >= 0 ? " · ttft=" + ttftMs + "ms" : "") + lastPrefill;
-                tvFooter.setText(tokens + " tokens · " + lastRateText + " · " + steps + (steps == 1 ? " step" : " steps") + tt + dbg + pf);
-            }
-            scrollToBottom();
-        });
-    }
-
-    @Override public void onError(String msg) {
-        ui.post(() -> {
-            setSendMode(false);
-            if (curMsg != null) {
-                TextView e = monoText("ERROR · " + msg, 10f, RED, false);
-                e.setBackground(roundBg(RED_BG, 8));
-                e.setPadding(dp(8), dp(6), dp(8), dp(6));
-                e.setLineSpacing(0, 1.15f);
-                curMsg.addView(e, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0));
-            } else if (tvFooter != null) {
-                tvFooter.setText("ERROR · " + msg);
-            }
-            scrollToBottom();
-        });
-    }
-
-    @Override public void onStatus(String status) {
-        ui.post(() -> {
-            if (status != null && status.startsWith("stopping")) tvRate.setText(status);
-        });
-    }
-
-    @Override public void onSitesChanged() {
-        ui.post(this::updateSitesBadge);
-    }
-
-    private void updateSitesBadge() {
-        int n = Tools.sites.size();
-        tvSites.setText(n > 0 ? "SITES " + n : "SITES");
-    }
-
-    // ------------------------------------------------------------------ load overlay
-    private void buildLoadOverlay() {
-        loadOverlay = new LinearLayout(this);
-        loadOverlay.setOrientation(LinearLayout.VERTICAL);
-        loadOverlay.setBackgroundColor(BG);
-        loadOverlay.setGravity(Gravity.CENTER);
-        loadOverlay.setPadding(dp(34), dp(20), dp(34), dp(20));
-        loadOverlay.setClickable(true);
-
-        tvLoadTitle = monoText("LOADING ON NPU", 13f, TEXT, true);
-        tvLoadTitle.setLetterSpacing(0.14f);
-        tvLoadTitle.setGravity(Gravity.CENTER);
-        loadOverlay.addView(tvLoadTitle);
-
-        tvLoadDetail = monoText("", 11f, DIM, false);
-        tvLoadDetail.setGravity(Gravity.CENTER);
-        tvLoadDetail.setLineSpacing(0, 1.25f);
-        loadOverlay.addView(tvLoadDetail, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0));
-
-        loadProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        loadProgress.setMax(1000);
-        loadProgress.setProgress(0);
-        loadProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(TEXT));
-        loadProgress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(LINE));
-        loadOverlay.addView(loadProgress, lpMargins(dp(230), dp(4), 0, 20, 0, 0));
-
-        tvLoadPct = monoText("", 10.5f, ACCENT, false);
-        tvLoadPct.setGravity(Gravity.CENTER);
-        loadOverlay.addView(tvLoadPct, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
-
-        tvLoadLog = monoText("", 8.5f, 0xFF7A8088, false);
-        tvLoadLog.setLineSpacing(0, 1.15f);
-        tvLoadLog.setGravity(Gravity.START);
-        tvLoadLog.setVisibility(View.GONE);
-        tvLoadLog.setBackground(roundBg(PANEL2, 10));
-        tvLoadLog.setPadding(dp(10), dp(8), dp(10), dp(8));
-        loadOverlay.addView(tvLoadLog, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 16, 0, 0));
-
-        btnRetry = monoText("RETRY", 12f, BG, true);
-        btnRetry.setBackground(roundBg(TEXT, 20));
-        btnRetry.setPadding(dp(22), dp(11), dp(22), dp(11));
-        btnRetry.setGravity(Gravity.CENTER);
-        btnRetry.setClickable(true);
-        btnRetry.setOnClickListener(v -> onRetryEngine());
-        loadOverlay.addView(btnRetry, lpMargins(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 20, 0, 0));
-        loadOverlay.setVisibility(View.GONE);
-    }
-
-    private void showLoadOverlay(String title, String detail) {
-        loadFailed = false;
-        lastLoadDetail = detail == null ? "" : detail;
-        tvLoadTitle.setText(title);
-        tvLoadDetail.setText(detail);
-        tvLoadPct.setText("");
-        tvLoadLog.setVisibility(View.GONE);
-        tvLoadLog.setText("");
-        loadProgress.setProgress(0);
-        btnRetry.setVisibility(View.GONE);
-        loadOverlay.setVisibility(View.VISIBLE);
-        loadStart = SystemClock.uptimeMillis();
-    }
-
-    private void showLoadError(String msg) {
-        loadFailed = true;
-        tvLoadTitle.setText("ENGINE ERROR");
-        String m = msg == null ? "unknown error" : msg;
-        tvLoadDetail.setText(m + (lastLoadDetail.isEmpty() ? "" : "\nlast: " + lastLoadDetail));
-        String t = engine != null ? engine.logTail(16) : "";
-        if (!t.isEmpty()) {
-            tvLoadLog.setText(t);
-            tvLoadLog.setVisibility(View.VISIBLE);
-        }
-        btnRetry.setVisibility(View.VISIBLE);
-        loadOverlay.setVisibility(View.VISIBLE);
-    }
-
-    private void onRetryEngine() {
-        engine.stop();
-        showLoadOverlay("LOADING ON NPU", "starting engine…");
-        startEngine();
-    }
-
-    private void updateLoadProgress(String net, int layer, String src, double ms) {
-        if (loadFailed) return;
-        int count;
-        String detail;
-        if ("embed".equals(net)) {
-            count = 0;
-            detail = "preparing embeddings…";
-        } else if ("lmhead".equals(net)) {
-            count = 121;
-            detail = "output head (128256 tokens) · " + ("cache".equals(src) ? "cached" : Math.round(ms) + " ms") + "…";
-        } else {
-            int idx = "qkv".equals(net) ? 0 : "o".equals(net) ? 1 : "gateup".equals(net) ? 2 : "down".equals(net) ? 3 : 0;
-            count = Math.max(1, (layer - 1) * 4 + idx + 1);
-            detail = "layer " + Math.min(30, Math.max(1, layer)) + "/30 · " + net + " · " + ("cache".equals(src) ? "restored from cache" : "compiled " + Math.round(ms) + " ms");
-        }
-        loadProgress.setProgress(Math.min(1000, count * 1000 / 121));
-        tvLoadPct.setText(count + " / 121");
-        long secs = (SystemClock.uptimeMillis() - loadStart) / 1000;
-        lastLoadDetail = detail + " · " + secs + "s";
-        tvLoadDetail.setText(detail + "\n" + secs + "s elapsed");
-    }
-
-    private void updateNpuPill(String text, int textColor, int bgColor) {
-        tvNpu.setText(text);
-        tvNpu.setTextColor(textColor);
-        tvNpu.setBackground(roundBg(bgColor, 9));
-    }
-
-    // ------------------------------------------------------------------ sites panel
-    private void buildSitesPanel() {
-        sitesPanel = new LinearLayout(this);
-        sitesPanel.setOrientation(LinearLayout.VERTICAL);
-        sitesPanel.setBackgroundColor(BG);
-        sitesPanel.setVisibility(View.GONE);
-        sitesPanel.setClickable(true);
-
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(16), 0, dp(12), 0);
-        TextView title = monoText("OPENED SITES", 14f, TEXT, true);
-        title.setLetterSpacing(0.12f);
-        bar.addView(title);
-        tvSitesCount = monoText("", 10.5f, FAINT, false);
-        bar.addView(tvSitesCount, lpMargins(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 10, 0, 0, 0));
-        View sp = new View(this);
-        bar.addView(sp, lp(0, 1, 1f));
-        TextView close = pillButton("CLOSE", 10f);
-        close.setOnClickListener(v -> sitesPanel.setVisibility(View.GONE));
-        bar.addView(close);
-        sitesPanel.addView(bar, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
-
-        View div = new View(this);
-        div.setBackgroundColor(LINE);
-        sitesPanel.addView(div, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(false);
-        sitesList = new LinearLayout(this);
-        sitesList.setOrientation(LinearLayout.VERTICAL);
-        sitesList.setPadding(dp(14), dp(12), dp(14), dp(16));
-        sv.addView(sitesList);
-        sitesPanel.addView(sv, lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-    }
-
-    private void showSites() {
-        rebuildSitesList();
-        sitesPanel.setVisibility(View.VISIBLE);
-    }
-
-    private void rebuildSitesList() {
-        sitesList.removeAllViews();
-        List<Tools.Site> snap;
-        synchronized (Tools.sites) { snap = new ArrayList<>(Tools.sites); }
-        tvSitesCount.setText(snap.isEmpty() ? "" : snap.size() + (snap.size() == 1 ? " entry" : " entries"));
-        if (snap.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("Nothing opened yet.\n\nWeb searches and pages fetched by BitNet will be listed here.");
-            empty.setTextColor(FAINT);
-            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            empty.setLineSpacing(0, 1.3f);
-            empty.setPadding(dp(4), dp(40), dp(4), 0);
-            sitesList.addView(empty);
-            return;
-        }
-        for (Tools.Site s : snap) {
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(roundBgStroke(PANEL2, LINE, 12, 1));
-            card.setPadding(dp(12), dp(10), dp(12), dp(10));
-            LinearLayout head = new LinearLayout(this);
-            head.setOrientation(LinearLayout.HORIZONTAL);
-            head.setGravity(Gravity.CENTER_VERTICAL);
-            boolean page = "page".equals(s.type);
-            TextView badge = monoText(page ? "PAGE" : "SEARCH", 8.5f, page ? GREEN : YELLOW, true);
-            badge.setBackground(roundBg(page ? GREEN_BG : YELLOW_BG, 6));
-            badge.setPadding(dp(6), dp(2), dp(6), dp(2));
-            badge.setLetterSpacing(0.08f);
-            head.addView(badge);
-            View sp = new View(this);
-            head.addView(sp, lp(0, 1, 1f));
-            TextView time = monoText(s.time, 9.5f, FAINT, false);
-            head.addView(time);
-            card.addView(head);
-
-            TextView t = new TextView(this);
-            t.setText(s.title);
-            t.setTextColor(TEXT);
-            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            t.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-            t.setMaxLines(2);
-            t.setEllipsize(TextUtils.TruncateAt.END);
-            card.addView(t, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 7, 0, 0));
-
-            TextView u = monoText(s.url, 9.5f, ACCENT, false);
-            u.setMaxLines(2);
-            u.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-            card.addView(u, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
-
-            if (s.snippet != null && !s.snippet.isEmpty()) {
-                TextView sn = new TextView(this);
-                sn.setText(s.snippet);
-                sn.setTextColor(DIM);
-                sn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-                sn.setLineSpacing(0, 1.2f);
-                sn.setMaxLines(4);
-                sn.setEllipsize(TextUtils.TruncateAt.END);
-                card.addView(sn, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
-            }
-            card.setClickable(true);
-            card.setOnClickListener(v -> {
-                try {
-                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(s.url));
-                    startActivity(i);
-                } catch (Throwable ignored) {}
-            });
-            sitesList.addView(card, lpMargins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 10));
-        }
-    }
-
-    // ------------------------------------------------------------------ engine lifecycle
-    private void initTokenizerAndEngine() {
-        showLoadOverlay("LOADING ON NPU", "loading tokenizer…");
-        ui.post(() -> updateNpuPill("LOADING", YELLOW, YELLOW_BG));
-        new Thread(() -> {
-            try {
-                Tokenizer t = Tokenizer.load(ModelStore.tokenizerFile(this));
-                tokenizer = t;
-                int[] testIds = t.encode("Hello, world!");
-                final String tokTest = "tok[Hello, world!]=" + Arrays.toString(testIds) + " dec=" + t.decode(testIds)
-                        + " tmpl=" + Arrays.toString(t.encode("<|begin_of_text|>User: hi<|eot_id|>Assistant: "));
-                ui.post(() -> {
-                    diagText.setLength(0);
-                    diagText.append(tokTest);
-                    refreshWelcomeDiag();
-                    harness = new AgentHarness(engine, tokenizer, this);
-                    startEngine();
-                });
-            } catch (Throwable e) {
-                String m = e.getMessage() == null ? e.toString() : e.getMessage();
-                ui.post(() -> showLoadError("Could not load tokenizer.json:\n" + m));
-            }
-        }, "tok-load").start();
-    }
-
-    /** Extra engine flags for testing without reinstalling: launch intent extra "engine_args" or args.txt in external files dir. */
-    private List<String> extraEngineArgs() {
-        List<String> out = new ArrayList<>();
-        try {
-            String raw = getIntent() != null ? getIntent().getStringExtra("engine_args") : null;
-            java.io.File f = new java.io.File(getExternalFilesDir(null), "args.txt");
-            if (f.isFile()) {
-                java.io.FileInputStream in = new java.io.FileInputStream(f);
-                byte[] b = new byte[(int) Math.min(4096, f.length())];
-                int n = in.read(b);
-                in.close();
-                if (n > 0) raw = (raw == null ? "" : raw + " ") + new String(b, 0, n, java.nio.charset.StandardCharsets.UTF_8);
-            }
-            if (raw != null) {
-                for (String p : raw.trim().split("\\s+")) if (!p.isEmpty()) out.add(p);
-            }
-        } catch (Throwable ignored) {}
-        return out;
-    }
-
+    // ------------------------------------------------------------------ engine
     private void startEngine() {
-        if (destroyed) return;
-        engineReady = false;
-        input.setEnabled(false);
-        try {
-            List<String> args = new ArrayList<>();
-            args.add("--model");
-            args.add(ModelStore.modelFile(this).getAbsolutePath());
-            args.add("--cache");
-            args.add(ModelStore.cacheDir(this).getAbsolutePath());
-            args.add("--ctx");
-            args.add("2048");
-            args.add("--batch");
-            args.add("8");
-            args.add("--verify");
-            List<String> extra = extraEngineArgs();
-            if (!extra.isEmpty()) {
-                args.addAll(extra);
-                diagText.append("\nargs ").append(android.text.TextUtils.join(" ", extra));
-                refreshWelcomeDiag();
-            }
-            engine.start(this, args.toArray(new String[0]));
-        } catch (Throwable e) {
-            String m = e.getMessage() == null ? e.toString() : e.getMessage();
-            showLoadError("Could not start native engine:\n" + m);
+        state = State.STARTING;
+        loadDone = 0;
+        loadStart = SystemClock.uptimeMillis();
+        refreshStatus();
+        work.execute(() -> {
+            try {
+                if (tokenizer == null) {
+                    tokenizer = Tokenizer.load(ModelStore.tokenizerFile(this));
+                    harness = new AgentHarness(engine, tokenizer, this);
+                }
+                engine.start(this);
+            } catch (Exception e) { ui.post(() -> engineFailed("BitNet could not start: " + Tools.reason(e))); }
+        });
+    }
+
+    private void engineFailed(String why) {
+        state = State.FAILED;
+        failure = why;
+        if (live != null) {
+            live.error = why;
+            queued = false;
+            onFinished(live);
         }
+        refreshStatus();
+        keepAwake();
     }
 
-    private void onEngineLoaded(JSONObject o) {
-        if (loadFailed) return;
-        engineReady = true;
-        loadOverlay.setVisibility(View.GONE);
-        updateNpuPill("NPU 990", GREEN, GREEN_BG);
-        input.setEnabled(true);
-        setSendMode(false);
-        tvRate.setText("ready");
-        lastRateText = "";
-    }
-
-    // EngineClient.Listener — called on the engine reader thread
     @Override public void onEvent(String ev, JSONObject o) {
-        if ("perf".equals(ev)) {
-            lastPerf = "io=" + o.optString("io") + " comp=" + o.optString("comp") + " lm=" + o.optString("lm")
-                    + " fwd=" + o.optString("fwd") + " attn=" + o.optString("attn") + " prep=" + o.optString("prep")
-                    + " post=" + o.optString("post") + " qkv=" + o.optString("qkv") + " o=" + o.optString("oproj")
-                    + " gu=" + o.optString("gu") + " dn=" + o.optString("dn") + " calls=" + o.optInt("calls");
-            return;
-        }
-        if ("tok".equals(ev) || "done".equals(ev)) {
-            if (harness != null) harness.onEvent(ev, o);
-            return;
-        }
-        if ("error".equals(ev)) {
-            String msg = o.optString("msg", "engine error");
-            if (harness != null) harness.onEvent(ev, o);
-            if (!engineReady) ui.post(() -> showLoadError(msg));
-            return;
-        }
-        if ("load".equals(ev)) {
-            String net = o.optString("net", "");
-            int layer = o.optInt("layer", 0);
-            String src = o.optString("src", "");
-            double ms = o.optDouble("ms", 0);
-            ui.post(() -> updateLoadProgress(net, layer, src, ms));
-        } else if ("cache".equals(ev)) {
-            final String line = "CACHE restored=" + o.optInt("restored") + " compiled=" + o.optInt("compiled")
-                    + " store_ok=" + o.optInt("store_ok") + " store_fail=" + o.optInt("store_fail")
-                    + " restore_fail=" + o.optInt("restore_fail") + " cc_rc=" + o.optInt("cc_rc", -99)
-                    + " opt_rc=" + o.optInt("opt_rc", -99) + " pref_rc=" + o.optInt("pref_rc", -99)
-                    + " prio_rc=" + o.optInt("prio_rc", -99) + " boost_rc=" + o.optInt("boost_rc", -99) + " err=" + o.optString("err", "")
-                    + " rss=" + o.optLong("rss") + " hwm=" + o.optLong("hwm")
-                    + " dir=" + o.optString("dir", "");
-            ui.post(() -> {
-                diagText.append("\n").append(line);
-                refreshWelcomeDiag();
-            });
-        } else if ("verify".equals(ev)) {
-            String extra = o.has("text") ? " cnt=" + o.optInt("count", 0) + " [" + o.optString("text", "") + "]" : "";
-            final String line = o.optString("stage", o.optString("after", "?"))
-                    + " maxabs=" + o.optString("maxabs", "?") + " cos=" + o.optString("cos", "?")
-                    + " rmsN=" + o.optString("rms_npu", "?") + " rmsC=" + o.optString("rms_ref", "?")
-                    + " nan/inf=" + o.optString("nan_npu", "?") + "/" + o.optString("inf_npu", "?")
-                    + " maxN=" + o.optString("max_npu", "?") + extra;
-            ui.post(() -> {
-                diagText.append("\n").append(line);
-                refreshWelcomeDiag();
-            });
-        } else if ("loaded".equals(ev)) {
-            ui.post(() -> onEngineLoaded(o));
-        } else if ("prefill".equals(ev)) {
-            final String pf = " prefill=" + o.optString("ms") + "ms/" + o.optInt("tokens") + "t";
-            ui.post(() -> {
-                lastPrefill = pf;
-                if (harness != null && harness.isBusy()) tvRate.setText("reading…");
-            });
+        switch (ev) {
+            case "load": {
+                boolean compile = o.optString("phase").equals("compile");
+                int d = o.optInt("done"), t = o.optInt("total", 1);
+                ui.post(() -> { state = compile ? State.COMPILING : State.STARTING; loadDone = d; loadTotal = Math.max(1, t); refreshStatus(); keepAwake(); });
+                break;
+            }
+            case "loaded":
+                ui.post(() -> { state = State.READY; crashes = 0; ready(); });
+                break;
+            case "error":
+                if (state != State.READY) { String m = o.optString("msg"); ui.post(() -> engineFailed(m)); break; }
+            default:
+                harness.onEvent(ev, o);
         }
     }
 
-    @Override public void onLog(String line) {
-        // non-JSON stdout from the child (rare); ignore
+    private void ready() {
+        refreshStatus();
+        keepAwake();
+        work.execute(() -> ModelStore.deleteOldCaches(this));
+        if (live != null && queued) begin(); else applySettings();
     }
 
     @Override public void onExit(int code) {
         ui.post(() -> {
-            if (destroyed) return;
-            boolean wasReady = engineReady;
-            engineReady = false;
-            input.setEnabled(false);
-            if (!wasReady || !loadFailed) {
-                if (!loadFailed) {
-                    updateNpuPill("ERROR", RED, RED_BG);
-                    showLoadError("Native engine exited (code " + code + ").");
-                }
-            }
-            setSendMode(false);
+            if (destroyed || state == State.FAILED) return;
+            boolean wasReady = state == State.READY;
+            if (wasReady) work.execute(() -> harness.fail("BitNet stopped unexpectedly. It is starting again; tap the arrow to retry."));
+            if (++crashes <= 2) startEngine();
+            else engineFailed("BitNet stopped unexpectedly (code " + code + "). Close other large apps and try again.");
         });
+    }
+
+    /** Hands the settings to the harness and preloads the prompt, so the first answer starts sooner. */
+    private void applySettings() {
+        final Chat c = chat;
+        final boolean tools = toolsOn(), idle = live == null && state == State.READY;
+        final String custom = prefs.getString("custom", "");
+        final EngineClient.Style style = EngineClient.Style.valueOf(prefs.getString("style", "BALANCED"));
+        work.execute(() -> {
+            if (harness == null) return;
+            harness.toolsOn = tools;
+            harness.custom = custom;
+            harness.style = style;
+            harness.setChat(c, true);
+            if (idle) harness.warm();
+        });
+    }
+
+    private void refreshStatus() {
+        if (status == null) return;
+        String s;
+        int color = W.DIM;
+        boolean card = false;
+        if (state == State.COMPILING) {
+            int pct = loadDone * 100 / loadTotal;
+            s = "Preparing the NPU · " + pct + "%";
+            card = true;
+            prepTitle.setText("Preparing the NPU");
+            prepText.setText("This happens once after an update and takes a few minutes. You can already write a message. Keep the app open.");
+            prepBar.setVisibility(View.VISIBLE);
+            prepBar.setProgress(loadDone * 1000 / loadTotal);
+        } else if (state == State.STARTING) s = loadDone > 0 ? "Starting · " + loadDone * 100 / loadTotal + "%" : "Starting…";
+        else if (state == State.FAILED) {
+            s = "Not running. Tap to start again";
+            color = W.BAD;
+            card = true;
+            prepTitle.setText("BitNet is not running");
+            prepText.setText(failure);
+            prepBar.setVisibility(View.GONE);
+        } else if (live == null) s = "Ready · on this phone";
+        else if (live.tokPerSec > 0 || live.tokens > 1) {
+            s = live.tokPerSec > 0 && showStats() ? String.format(Locale.US, "Writing · %.0f tok/s", live.tokPerSec) : "Writing";
+        } else s = "Reading your message";
+        status.setText(s);
+        status.setTextColor(color);
+        prepCard.setVisibility(card ? View.VISIBLE : View.GONE);
+        if (live != null && liveView != null && live.text.isEmpty()) liveView.update(true, showStats(), waitText());
+    }
+
+    // ------------------------------------------------------------------ drawer and sheets
+    private void hideKeyboard() {
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
+        input.clearFocus();
+    }
+
+    private void closeSheet() {
+        if (sheet == null) return;
+        root.removeView(sheet);
+        sheet = null;
+        chatScreen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    }
+
+    /** Panel over the chat: from the left edge (drawer) or the bottom. */
+    private LinearLayout panel(String title, boolean drawer) {
+        closeSheet();
+        hideKeyboard();
+        FrameLayout f = new FrameLayout(this);
+        View shade = new View(this);
+        shade.setBackgroundColor(0x99000000);
+        shade.setContentDescription("Close");
+        shade.setOnClickListener(v -> closeSheet());
+        f.addView(shade);
+        LinearLayout c = w.col();
+        c.setClickable(true);
+        c.setBackground(w.round(W.PANEL, 20));
+        LinearLayout h = w.row();
+        h.setPadding(w.dp(20), w.dp(8), w.dp(6), w.dp(4));
+        TextView t = w.bold(title, 20, W.TEXT);
+        t.setAccessibilityHeading(true);
+        h.addView(t, w.lp(0, W.WRAP, 1));
+        h.addView(w.icon(R.drawable.ic_close, "Close", W.DIM, v -> closeSheet()), w.lp(w.dp(48), w.dp(48)));
+        c.addView(h);
+        int width = getResources().getDisplayMetrics().widthPixels;
+        FrameLayout.LayoutParams p = drawer ? new FrameLayout.LayoutParams(Math.min(w.dp(330), width - w.dp(56)), W.MATCH, Gravity.START)
+                : new FrameLayout.LayoutParams(Math.min(w.dp(560), width), W.WRAP, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        if (!drawer) p.topMargin = w.dp(64);
+        f.addView(c, p);
+        sheet = f;
+        root.addView(f);
+        chatScreen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        shade.setAlpha(0);
+        shade.animate().alpha(1).setDuration(160);
+        if (drawer) { c.setTranslationX(-w.dp(330)); c.animate().translationX(0).setDuration(200).setInterpolator(new android.view.animation.DecelerateInterpolator(2)); }
+        else { c.setTranslationY(w.dp(240)); c.animate().translationY(0).setDuration(200).setInterpolator(new android.view.animation.DecelerateInterpolator(2)); }
+        return c;
+    }
+
+    private LinearLayout scrolling(LinearLayout panel, boolean fill) {
+        ScrollView s = new ScrollView(this);
+        LinearLayout l = w.col();
+        s.addView(l);
+        panel.addView(s, w.lp(W.MATCH, fill ? 0 : W.WRAP, 1));
+        return l;
+    }
+
+    private void openChat(Chat c) {
+        if (live != null) { Toast.makeText(this, "Stop the answer first", Toast.LENGTH_SHORT).show(); return; }
+        chat.save(getFilesDir());
+        chat = c;
+        closeSheet();
+        render();
+        applySettings();
+    }
+
+    private void openDrawer() {
+        LinearLayout p = panel("Chats", true);
+        LinearLayout list = scrolling(p, true);
+        history.sort((a, b) -> Long.compare(b.updated, a.updated));
+        if (history.isEmpty()) list.addView(w.text("Your chats will be listed here.", 15, W.DIM), w.lp(W.MATCH, W.WRAP, 20, 12, 20, 0));
+        for (Chat c : new ArrayList<>(history)) {
+            LinearLayout r = w.row();
+            r.setPadding(w.dp(12), 0, 0, 0);
+            r.setBackground(w.press(c == chat ? w.round(W.RAISED, 12) : null, 12));
+            LinearLayout t = w.col();
+            t.addView(w.line(w.text(c.title(), 15.5f, W.TEXT)));
+            t.addView(w.text(System.currentTimeMillis() - c.updated < 60000 ? "Just now" : DateUtils.getRelativeTimeSpanString(c.updated, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS), 12.5f, W.FAINT));
+            r.addView(t, w.lp(0, W.WRAP, 1));
+            r.addView(w.icon(R.drawable.ic_delete, "Delete chat", W.FAINT, v -> confirm("Delete this chat?", c.title(), "Delete", () -> { remove(c); openDrawer(); })), w.lp(w.dp(48), w.dp(56)));
+            r.setOnClickListener(v -> { if (c == chat) closeSheet(); else openChat(c); });
+            list.addView(r, w.lp(W.MATCH, W.WRAP, 8, 1, 8, 1));
+        }
+        LinearLayout s = w.row();
+        s.setPadding(w.dp(20), 0, w.dp(20), 0);
+        s.setMinimumHeight(w.dp(56));
+        s.addView(w.glyph(R.drawable.ic_settings, W.DIM), w.lp(w.dp(22), w.dp(22)));
+        s.addView(w.text("Settings", 16, W.TEXT), w.lp(W.WRAP, W.WRAP, 14, 0, 0, 0));
+        s.setBackground(w.press(null, 12));
+        s.setOnClickListener(v -> openSettings());
+        p.addView(s, w.lp(W.MATCH, W.WRAP, 0, 4, 0, 8));
+    }
+
+    private void remove(Chat c) {
+        if (c == chat && live != null) { Toast.makeText(this, "Stop the answer first", Toast.LENGTH_SHORT).show(); return; }
+        history.remove(c);
+        Chat.delete(getFilesDir(), c.id);
+        if (c == chat) { chat = new Chat(); render(); applySettings(); }
+    }
+
+    private void confirm(String title, String text, String yes, Runnable r) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(text).setNegativeButton("Cancel", null).setPositiveButton(yes, (d, i) -> r.run()).show();
+    }
+
+    private void openSources() {
+        LinearLayout l = scrolling(panel("Web pages used", false), false);
+        l.setPadding(w.dp(20), 0, w.dp(20), w.dp(20));
+        for (Chat.Site s : chat.sites()) l.addView(MessageView.site(w, s, this::open), w.lp(W.MATCH, W.WRAP));
+    }
+
+    private void openSettings() {
+        LinearLayout l = scrolling(panel("Settings", false), false);
+        l.setPadding(w.dp(20), 0, w.dp(20), w.dp(20));
+        l.addView(w.bold("Answer style", 15, W.TEXT));
+        LinearLayout seg = w.row();
+        String[][] styles = {{"PRECISE", "Precise"}, {"BALANCED", "Balanced"}, {"CREATIVE", "Creative"}};
+        for (String[] s : styles) {
+            TextView t = w.button(s[1], false, null);
+            t.setPadding(0, 0, 0, 0);
+            t.setOnClickListener(v -> { prefs.edit().putString("style", s[0]).apply(); paintStyles(seg, styles); applySettings(); });
+            LinearLayout.LayoutParams p = w.lp(0, w.dp(48), 1);
+            if (seg.getChildCount() > 0) p.setMarginStart(w.dp(8));
+            seg.addView(t, p);
+        }
+        paintStyles(seg, styles);
+        l.addView(seg, w.lp(W.MATCH, W.WRAP, 0, 10, 0, 22));
+
+        l.addView(w.bold("Custom instructions", 15, W.TEXT));
+        l.addView(w.text("Added to every chat, for example your name or how you like answers.", 14, W.DIM));
+        EditText e = new EditText(this);
+        e.setText(prefs.getString("custom", ""));
+        e.setHint("Answer in British English.");
+        e.setHintTextColor(W.FAINT);
+        e.setTextColor(W.TEXT);
+        e.setTextSize(15.5f);
+        e.setMaxLines(5);
+        e.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(600)});
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        e.setBackground(w.round(W.RAISED, 14));
+        e.setPadding(w.dp(14), w.dp(12), w.dp(14), w.dp(12));
+        l.addView(e, w.lp(W.MATCH, W.WRAP, 0, 10, 0, 16));
+        e.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            public void onViewAttachedToWindow(View v) {}
+            public void onViewDetachedFromWindow(View v) {
+                String s = e.getText().toString().trim();
+                if (destroyed || s.equals(prefs.getString("custom", ""))) return;
+                prefs.edit().putString("custom", s).apply();
+                applySettings();
+            }
+        });
+
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setText("Show speed under answers");
+        sw.setTextColor(W.TEXT);
+        sw.setTextSize(15.5f);
+        sw.setMinHeight(w.dp(52));
+        sw.setChecked(showStats());
+        sw.setOnCheckedChangeListener((v, on) -> { prefs.edit().putBoolean("stats", on).apply(); if (live == null) render(); });
+        l.addView(sw, w.lp(W.MATCH, W.WRAP));
+
+        l.addView(w.bold("About", 15, W.TEXT), w.lp(W.WRAP, W.WRAP, 0, 18, 0, 4));
+        String v = "";
+        try { v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) {}
+        TextView a = w.text("BitNet " + v + "\nModel: Microsoft BitNet b1.58 2B 4T, running on the MediaTek NPU.\nIt is a small model. It can be wrong, so check what matters.", 14, W.DIM);
+        a.setLineSpacing(0, 1.25f);
+        l.addView(a, w.lp(W.MATCH, W.WRAP, 0, 0, 0, 14));
+        l.addView(w.button("Copy diagnostics", false, x -> copy(diagnostics())), w.lp(W.MATCH, W.WRAP, 0, 0, 0, 10));
+        TextView del = w.button("Delete all chats", false, x -> confirm("Delete all chats?", "This cannot be undone.", "Delete all", () -> {
+            if (live != null) { Toast.makeText(this, "Stop the answer first", Toast.LENGTH_SHORT).show(); return; }
+            for (Chat c : new ArrayList<>(history)) remove(c);
+            closeSheet();
+        }));
+        del.setTextColor(W.BAD);
+        l.addView(del, w.lp(W.MATCH, W.WRAP));
+    }
+
+    private void paintStyles(LinearLayout seg, String[][] styles) {
+        String now = prefs.getString("style", "BALANCED");
+        for (int i = 0; i < styles.length; i++) {
+            boolean on = styles[i][0].equals(now);
+            TextView t = (TextView) seg.getChildAt(i);
+            t.setTextColor(on ? 0xFF0B1220 : W.TEXT);
+            t.setBackground(w.press(w.round(on ? W.ACCENT : W.RAISED, 14), 14));
+            t.setSelected(on);
+        }
+    }
+
+    private String diagnostics() {
+        return Build.MANUFACTURER + " " + Build.MODEL + ", " + Build.HARDWARE + ", Android " + Build.VERSION.RELEASE + "\nState: " + state + " " + failure + "\n" + engine.log();
     }
 }

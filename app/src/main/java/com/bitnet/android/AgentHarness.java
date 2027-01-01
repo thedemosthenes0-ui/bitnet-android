@@ -2,396 +2,280 @@ package com.bitnet.android;
 
 import org.json.JSONObject;
 
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Agent loop on top of the native NPU engine:
- * builds the chat prompt with the BitNet template (Role: content<|eot_id|>),
- * streams tokens, parses [reasoning] and [tool] calls, executes tools, keeps the
- * engine KV cache in sync (incremental continuation + truncate on early stop),
- * and rebuilds/truncates history when the context budget is exceeded.
+ * Agent loop on top of the native engine: turns a Chat into a prompt (template "Role: text<|eot_id|>"),
+ * streams the answer into a Chat.Message, runs the tool the model asks for and lets it continue.
+ * Each request carries the whole prompt; the engine only computes what changed since the last one.
  */
 public class AgentHarness {
     public interface Ui {
-        void onAssistantStart();
-        void onReasoning(String reasoning, boolean closed);
-        void onAnswer(String answer);
-        void onTool(String name, String args, String result, boolean running);
-        void onTok(int n, double dtMs);
-        void onTurnDone(int tokens, double tokPerSec, int rounds);
-        void onError(String msg);
-        void onStatus(String status);
-        void onSitesChanged();
+        /** The message changed (text, steps). Called often, from a background thread. */
+        void onUpdate();
+        /** The answer is complete, stopped or failed (message.error). */
+        void onFinished(Chat.Message m);
     }
 
-    public static final String SYSTEM_PROMPT =
-            "You are BitNet, offline on this phone's MediaTek NPU. " +
-            "Think privately in <reasoning>...</reasoning>, then give the answer.\n" +
-            "Tools with JSON args: <tool name=\"web_search\">{\"query\":\"...\"}</tool> " +
-            "<tool name=\"web_fetch\">{\"url\":\"https://...\"}</tool> " +
-            "<tool name=\"run_code\">{\"code\":\"print(2+2)\"}</tool>\n" +
-            "Use web_search for current facts, web_fetch to read a page, run_code for math or data. " +
-            "When you need a tool, end your turn with one tool call; the system replies with Tool: and you continue. " +
-            "Never invent tool results. Otherwise answer concisely in plain text.";
-
-    private static final int CTX = 2048;
-    private static final int MAX_NEW = 340;
-    private static final int MAX_ROUNDS = 5;
-    private static final int[] STOP_IDS = new int[]{Tokenizer.EOT, Tokenizer.END_OF_TEXT};
-    private static final Pattern TOOL_PAT = Pattern.compile("<tool\\s+name=\"([^\"]+)\"\\s*>([\\s\\S]*?)</tool>");
+    public static final int CTX = 2048; // the engine compiles its graphs for this size
+    private static final int MAX_NEW = 640;
+    private static final int MIN_NEW = 320;
+    private static final int MAX_ROUNDS = 3;
+    private static final int[] STOP = {Tokenizer.EOT, Tokenizer.END_OF_TEXT};
+    private static final Pattern TOOL = Pattern.compile("<tool\\s+name=\"([^\"]+)\"\\s*>\\s*([\\s\\S]*?)\\s*(</tool>|$)");
 
     private final EngineClient engine;
     private final Tokenizer tok;
     private final Ui ui;
 
-    private final List<Integer> convTokens = new ArrayList<>(); // prompt tokens of the current round
-    private final List<Integer> kvTokens = new ArrayList<>();   // token prefix currently in the engine KV cache
-    private final List<String> transcript = new ArrayList<>();  // template-format turns for history rebuild
+    public volatile boolean toolsOn = true;
+    public volatile String custom = "";
+    public volatile EngineClient.Style style = EngineClient.Style.BALANCED;
 
-    private volatile boolean busy = false;
-    private volatile boolean stopRequested = false;
-    private int round = 0;
-    private int totalGenTokens = 0;
-    private double totalDecodeMs = 0;
-    private float genTemp = 0.55f;
-    private long seedCounter = 12345;
-
-    // per-round generation state
-    private List<Integer> genTokens = new ArrayList<>();
+    private Chat chat;
+    private Chat.Message msg;
+    /** Exact ids the model produced, per Step or Message: re-encoding its text could split differently and lose the KV cache. */
+    private final Map<Object, List<Integer>> exact = new WeakHashMap<>();
+    private int firstKept;        // oldest message still in the prompt
+    private boolean busy, stopped, toolFound;
+    private int rounds;
+    private double decodeMs;
+    private int decoded;
+    private long startedAt;
+    private String before = "";   // answer text of earlier rounds
+    private List<Integer> gen = new ArrayList<>();
     private Tokenizer.Stream stream;
-    private final StringBuilder roundRaw = new StringBuilder();
-    private int acceptCount = -1;
-    private boolean stoppingForTool = false;
-    private String pendingToolName = null;
-    private String pendingToolArgs = null;
+    private final StringBuilder raw = new StringBuilder();
+    private int seed = (int) (System.nanoTime() & 0xffffff);
 
-    // accumulators across tool rounds of one assistant message
-    private String reasoningAcc = "";
-    private String answerAcc = "";
-    private final List<Integer> allGenIds = new ArrayList<>();
+    public AgentHarness(EngineClient engine, Tokenizer tok, Ui ui) { this.engine = engine; this.tok = tok; this.ui = ui; }
 
-    public String debugGenIds() {
-        StringBuilder sb = new StringBuilder();
-        int n = Math.min(allGenIds.size(), 18);
-        for (int i = 0; i < n; i++) {
-            if (i > 0) sb.append(' ');
-            sb.append(allGenIds.get(i));
-        }
-        if (allGenIds.size() > n) sb.append(" …");
-        return sb.toString();
-    }
+    public synchronized boolean isBusy() { return busy; }
 
-    public String debugPromptInfo() {
-        return "p=" + convTokens.size() + " ids=" + debugGenIds();
-    }
-
-    public AgentHarness(EngineClient engine, Tokenizer tok, Ui ui) {
-        this.engine = engine;
-        this.tok = tok;
-        this.ui = ui;
-    }
-
-    public boolean isBusy() { return busy; }
-
-    public void resetState() {
-        stopRequested = true;
-        engine.stopGen();
-        busy = false;
-        round = 0;
-        convTokens.clear();
-        kvTokens.clear();
-        transcript.clear();
-        reasoningAcc = "";
-        answerAcc = "";
-        genTokens = new ArrayList<>();
-        roundRaw.setLength(0);
-        engine.reset();
-    }
-
-    public void cancel() {
-        if (!busy) return;
-        stopRequested = true;
-        engine.stopGen();
-        ui.onStatus("stopping…");
-    }
-
-    public synchronized void sendUser(final String text) {
+    public synchronized void setChat(Chat c, boolean reset) {
         if (busy) return;
+        if (reset || chat != c) firstKept = 0;
+        chat = c;
+    }
+
+    // ------------------------------------------------------------------ prompt
+    static String system(boolean tools, String custom) {
+        StringBuilder s = new StringBuilder("You are BitNet, a helpful assistant running on the user's phone. Give clear, correct and concise answers.");
+        s.append(" Today is ").append(new SimpleDateFormat("EEEE, d MMMM yyyy", Locale.ENGLISH).format(new Date())).append('.');
+        if (!custom.trim().isEmpty()) s.append('\n').append(custom.trim());
+        if (tools) s.append("\nTo use a tool, reply with only the tool call and nothing else:\n")
+                .append("<tool name=\"web_search\">{\"query\": \"words to search\"}</tool> for news, prices, weather, sports results or anything recent\n")
+                .append("<tool name=\"web_fetch\">{\"url\": \"https://...\"}</tool> to read a web page the user names\n")
+                .append("<tool name=\"run_code\">{\"code\": \"print(12*34)\"}</tool> to run JavaScript for exact arithmetic\n")
+                .append("For greetings, general knowledge, writing and coding, answer directly without a tool.");
+        return s.toString();
+    }
+
+    private void turn(List<Integer> out, String role, String text) {
+        tok.encodeText(role + ": " + text.trim(), out);
+        out.add(Tokenizer.EOT);
+    }
+
+    private List<Integer> systemTokens() {
+        List<Integer> out = new ArrayList<>();
+        out.add(Tokenizer.BOS);
+        turn(out, "System", system(toolsOn, custom));
+        return out;
+    }
+
+    private void assistant(List<Integer> out, Object key, String text) {
+        List<Integer> ids = exact.get(key);
+        tok.encodeText("Assistant: ", out);
+        if (ids != null) out.addAll(ids); else tok.encodeText(text.trim(), out);
+        out.add(Tokenizer.EOT);
+    }
+
+    /** Keeps the start and the end of a text that is too long for the context. */
+    private List<Integer> shorten(List<Integer> ids, int max) {
+        if (ids.size() <= max) return ids;
+        List<Integer> cut = new ArrayList<>(ids.subList(0, max * 7 / 10));
+        tok.encodeText("\n[…]\n", cut);
+        cut.addAll(ids.subList(ids.size() - max * 3 / 10 + 8, ids.size()));
+        return cut;
+    }
+
+    private List<Integer> encode(Chat.Message m, double f) {
+        List<Integer> out = new ArrayList<>();
+        if (m.user) {
+            turn(out, "User", m.text);
+            return shorten(out, (int) (900 * f));
+        }
+        for (int i = 0; i < m.steps.size(); i++) {
+            Chat.Step s = m.steps.get(i);
+            if (s.result == null) continue;
+            List<Integer> c = new ArrayList<>();
+            assistant(c, s, s.raw);
+            out.addAll(f < 1 ? shorten(c, (int) (300 * f)) : c);
+            List<Integer> r = new ArrayList<>();
+            turn(r, "Tool", s.result);
+            out.addAll(shorten(r, (int) (f * (m == msg && i == m.steps.size() - 1 ? 560 : 260)))); // an older result matters less
+        }
+        if (m != msg && !m.text.isEmpty()) assistant(out, m, m.text);
+        return out;
+    }
+
+    /** System + conversation + "Assistant: ". Old messages are dropped in bulk, so the KV cache stays useful for many turns. */
+    private List<Integer> prompt() {
+        for (double f = 1; ; f *= 0.7) { // a turn with long tool results can be too much even on its own
+            List<Integer> p = prompt(f);
+            if (p.size() <= CTX - MIN_NEW || f < 0.1) return p;
+        }
+    }
+
+    private List<Integer> prompt(double f) {
+        List<Integer> sys = systemTokens();
+        List<List<Integer>> parts = new ArrayList<>();
+        int total = sys.size() + 8, budget = CTX - MIN_NEW - 8;
+        for (int i = 0; i < chat.messages.size(); i++) {
+            List<Integer> p = encode(chat.messages.get(i), f);
+            parts.add(p);
+            if (i >= firstKept) total += p.size();
+        }
+        int last = lastUser();
+        if (total > budget) while (firstKept < last && (total > budget * 6 / 10 || !chat.messages.get(firstKept).user)) total -= parts.get(firstKept++).size();
+        List<Integer> out = new ArrayList<>(sys);
+        for (int i = Math.min(firstKept, last); i < parts.size(); i++) out.addAll(parts.get(i));
+        tok.encodeText("Assistant: ", out);
+        return out;
+    }
+
+    private int lastUser() {
+        int i = chat.messages.size() - 1;
+        while (i > 0 && !chat.messages.get(i).user) i--;
+        return Math.max(i, 0);
+    }
+
+    /** Loads the system prompt (and an opened chat) into the engine while the user is still typing. */
+    public synchronized void warm() {
+        if (busy || chat == null) return;
+        msg = null;
+        List<Integer> p = chat.messages.isEmpty() ? systemTokens() : prompt();
+        engine.prefill(p);
+    }
+
+    // ------------------------------------------------------------------ run
+    /** Answers the last user message of the chat into m, which must be the last message of that chat. */
+    public synchronized void answer(Chat.Message m) {
+        msg = m;
         busy = true;
-        stopRequested = false;
-        round = 0;
-        totalGenTokens = 0;
-        totalDecodeMs = 0;
-        reasoningAcc = "";
-        answerAcc = "";
-        allGenIds.clear();
-        transcript.add("User: " + text.trim() + "<|eot_id|>");
-        if (convTokens.isEmpty()) {
-            rebuildHistory();
-            // rebuild already appended "Assistant: "; convTokens empty only on first message or after reset
-        } else {
-            appendEncoded("User: " + text.trim() + "<|eot_id|>");
-            appendEncoded("Assistant: ");
-        }
-        ui.onAssistantStart();
-        startGeneration();
+        stopped = false;
+        rounds = 0;
+        decodeMs = 0;
+        decoded = 0;
+        before = "";
+        startedAt = System.currentTimeMillis();
+        round();
     }
 
-    private void appendEncoded(String s) {
-        for (int id : tok.encode(s)) convTokens.add(id);
-    }
-
-    private static void addAll(List<Integer> dst, int[] src) {
-        for (int v : src) dst.add(v);
-    }
-
-    private static boolean isPrefix(List<Integer> prefix, List<Integer> full) {
-        if (prefix.size() > full.size()) return false;
-        for (int i = 0; i < prefix.size(); i++) if (!prefix.get(i).equals(full.get(i))) return false;
-        return true;
-    }
-
-    /** Start or continue generation for the current convTokens. */
-    private void startGeneration() {
-        if (stopRequested) {
-            busy = false;
-            ui.onTurnDone(totalGenTokens, totalDecodeMs > 0 ? totalGenTokens * 1000.0 / totalDecodeMs : 0, round);
-            return;
-        }
-        if (!isPrefix(kvTokens, convTokens) || convTokens.size() + MAX_NEW + 12 > CTX) {
-            rebuildHistory();
-        }
-        boolean reset = kvTokens.isEmpty();
-        List<Integer> delta = new ArrayList<>(convTokens.subList(kvTokens.size(), convTokens.size()));
-        if (delta.isEmpty()) {
-            // Safety: nothing new to feed; rebuild from transcript
-            rebuildHistory();
-            reset = true;
-            delta = new ArrayList<>(convTokens);
-        }
-        genTokens = new ArrayList<>();
+    private void round() {
+        gen = new ArrayList<>();
         stream = new Tokenizer.Stream(tok);
-        roundRaw.setLength(0);
-        acceptCount = -1;
-        stoppingForTool = false;
-        pendingToolName = null;
-        pendingToolArgs = null;
-        long seed = seedCounter++;
-        engine.gen(delta, MAX_NEW, reset, genTemp, 40, 0.92f, 1.08f, STOP_IDS, (int) (seed & 0x7fffffff) + 1);
+        raw.setLength(0);
+        toolFound = false;
+        List<Integer> p = prompt();
+        engine.gen(p, Math.min(MAX_NEW, CTX - p.size() - 2), style, STOP, seed = (seed * 31 + 17) & 0x7fffffff);
     }
 
-    /** Rebuilds the prompt from transcript within the context budget and resets KV. */
-    private void rebuildHistory() {
-        convTokens.clear();
-        kvTokens.clear();
-        int budget = CTX - MAX_NEW - 16;
-        List<Integer> sys = new ArrayList<>();
-        sys.add(Tokenizer.BOS);
-        addAll(sys, tok.encode("System: " + SYSTEM_PROMPT + "<|eot_id|>"));
-        List<String> keep = new ArrayList<>();
-        int used = sys.size();
-        boolean dropped = false;
-        for (int i = transcript.size() - 1; i >= 0; i--) {
-            String e = transcript.get(i);
-            int[] tt = tok.encode(e);
-            if (used + tt.length + 6 > budget) {
-                if (keep.isEmpty()) {
-                    // newest entry too long: cut text to fit
-                    String cut = e;
-                    int maxLen = cut.length();
-                    while (maxLen > 40) {
-                        maxLen = maxLen * 3 / 4;
-                        String cand = cut.substring(0, Math.min(cut.length(), maxLen)) + " …[truncated]<|eot_id|>";
-                        int[] ct = tok.encode(cand);
-                        if (used + ct.length + 6 <= budget) { e = cand; tt = ct; break; }
-                    }
-                    if (used + tt.length + 6 > budget) { dropped = true; break; }
-                } else {
-                    dropped = true;
-                    break;
-                }
+    public synchronized void stop() {
+        if (!busy) return;
+        stopped = true;
+        engine.stopGen();
+        if (!msg.steps.isEmpty() && msg.steps.get(msg.steps.size() - 1).result == null) { // a tool is running: do not wait for it
+            Chat.Step s = msg.steps.get(msg.steps.size() - 1);
+            s.result = "stopped";
+            s.failed = true;
+            finish("");
+        }
+    }
+
+    /** The engine process died. */
+    public synchronized void fail(String why) { if (busy) finish(why); }
+
+    public synchronized void onEvent(String ev, JSONObject o) {
+        if (!busy) return;
+        if (ev.equals("tok")) {
+            if (toolFound) return; // tokens after </tool>
+            int id = o.optInt("id", -1);
+            if (id == Tokenizer.EOT || id == Tokenizer.END_OF_TEXT) return;
+            if (msg.ttftMs < 0) msg.ttftMs = System.currentTimeMillis() - startedAt;
+            gen.add(id);
+            raw.append(stream.push(id));
+            msg.tokens++;
+            if (raw.indexOf("</tool>") >= 0) { toolFound = true; engine.stopGen(); }
+            show();
+        } else if (ev.equals("done")) {
+            raw.append(stream.finish());
+            decodeMs += o.optDouble("decode_ms", 0);
+            decoded += Math.max(0, o.optInt("tokens") - 1);
+            if (decodeMs > 0) msg.tokPerSec = decoded * 1000.0 / decodeMs;
+            show();
+            Matcher t = TOOL.matcher(raw);
+            if (!stopped && toolsOn && rounds < MAX_ROUNDS && t.find() && !t.group(2).isEmpty()) runTool(t.group(1).trim(), t.group(2));
+            else finish("");
+        } else if (ev.equals("error")) {
+            finish(o.optString("msg", "engine error"));
+        }
+    }
+
+    private void runTool(String name, String args) {
+        final Chat.Step s = new Chat.Step();
+        s.tool = name;
+        s.args = args;
+        s.raw = raw.toString().trim();
+        exact.put(s, gen);
+        final Chat.Message m = msg;
+        m.steps.add(s);
+        before = m.text.isEmpty() ? "" : m.text.trim() + "\n\n";
+        ui.onUpdate();
+        new Thread(() -> {
+            String r = Tools.run(s);
+            synchronized (AgentHarness.this) {
+                if (!busy || msg != m || s.result != null) return; // stopped meanwhile
+                s.failed = r.startsWith("error");
+                s.result = r;
+                rounds++;
+                ui.onUpdate();
+                round();
             }
-            keep.add(0, e);
-            used += tt.length;
-        }
-        convTokens.addAll(sys);
-        if (dropped) appendEncoded("\n[Earlier conversation omitted.]\n");
-        for (String e : keep) appendEncoded(e);
-        appendEncoded("Assistant: ");
+        }, "tool").start();
     }
 
-    // ------------------------------------------------------------------ events
-    public void onEvent(String ev, JSONObject o) {
-        try {
-            if ("tok".equals(ev)) {
-                int id = o.optInt("id", -1);
-                if (id < 0) return;
-                genTokens.add(id);
-                allGenIds.add(id);
-                String txt = stream != null ? stream.push(id) : "";
-                roundRaw.append(txt);
-                totalGenTokens++;
-                ui.onTok(totalGenTokens, o.optDouble("dt", 0));
-                parseStream();
-            } else if ("done".equals(ev)) {
-                onDone(o);
-            } else if ("error".equals(ev)) {
-                String msg = o.optString("msg", "engine error");
-                busy = false;
-                stopRequested = false;
-                ui.onError(msg);
-            }
-        } catch (Throwable t) {
-            busy = false;
-            ui.onError("harness: " + t);
-        }
+    /** Splits the raw stream into reasoning and answer, hiding tool markup that is still being written. */
+    private void show() {
+        String s = raw.toString();
+        Matcher r = Pattern.compile("<(reasoning|think)>([\\s\\S]*?)(</\\1>|$)").matcher(s);
+        if (r.find()) { msg.reasoning = r.group(2).trim(); s = s.substring(0, r.start()) + s.substring(r.end()); }
+        int t = s.indexOf("<tool");
+        if (t >= 0) s = s.substring(0, t);
+        for (String tag : new String[]{"<tool", "<reasoning>", "<think>"})
+            for (int n = Math.min(tag.length() - 1, s.length()); n > 0; n--)
+                if (s.endsWith(tag.substring(0, n))) { s = s.substring(0, s.length() - n); break; }
+        msg.text = before + s.replaceFirst("^\\s+", "");
+        ui.onUpdate();
     }
 
-    private String[] displayState() {
-        String raw = roundRaw.toString();
-        String curReasoning = "", curAnswer = "";
-        boolean closed = false;
-        int rs = raw.indexOf("<reasoning>");
-        int re = raw.indexOf("</reasoning>");
-        if (rs >= 0) {
-            int start = rs + 11;
-            if (re >= start) {
-                curReasoning = raw.substring(start, re);
-                curAnswer = raw.substring(re + 12);
-                closed = true;
-            } else {
-                curReasoning = raw.substring(start);
-                // while streaming the opening tag, hide partial prefix like "<reas"
-            }
-        } else if (re >= 0) {
-            curReasoning = raw.substring(0, re);
-            curAnswer = raw.substring(re + 12);
-            closed = true;
-        } else {
-            curAnswer = raw;
-            // hide a partially streamed opening tag at the very start
-            String t = raw.trim();
-            if (t.startsWith("<") && t.length() < 11 && "<reasoning>".startsWith(t)) curAnswer = "";
-        }
-        int ti = curAnswer.indexOf("<tool");
-        int tc = curAnswer.indexOf("</tool");
-        if (ti < 0 || (tc >= 0 && tc < ti)) ti = tc;
-        if (ti >= 0) curAnswer = curAnswer.substring(0, ti);
-        curAnswer = hidePartialToolTail(curAnswer);
-        String fullR = reasoningAcc.isEmpty() ? curReasoning : (curReasoning.isEmpty() ? reasoningAcc : reasoningAcc + "\n" + curReasoning);
-        String fullA = answerAcc + curAnswer;
-        return new String[]{fullR, fullA, closed ? "1" : "0"};
-    }
-
-    private static String hidePartialToolTail(String s) {
-        for (String tag : new String[]{"</tool>", "<tool"}) {
-            int max = Math.min(tag.length() - 1, s.length());
-            for (int n = max; n >= 1; n--) {
-                if (tag.startsWith(s.substring(s.length() - n))) return s.substring(0, s.length() - n);
-            }
-        }
-        return s;
-    }
-
-    private void parseStream() {
-        String raw = roundRaw.toString();
-        Matcher tm = TOOL_PAT.matcher(raw);
-        if (tm.find()) {
-            String name = tm.group(1).trim();
-            String args = tm.group(2).trim();
-            if (pendingToolName == null) {
-                pendingToolName = name;
-                pendingToolArgs = args;
-            }
-            if (acceptCount < 0) {
-                // accept tokens up to the one that completed </tool>
-                acceptCount = genTokens.size();
-                stoppingForTool = true;
-                engine.stopGen();
-            }
-        }
-        String[] st = displayState();
-        ui.onReasoning(st[0], "1".equals(st[2]));
-        ui.onAnswer(st[1]);
-    }
-
-    private void freezeRound() {
-        String[] st = displayState();
-        reasoningAcc = st[0];
-        answerAcc = st[1];
-    }
-
-    private void onDone(JSONObject o) {
-        int pos = o.optInt("pos", -1);
-        int genCount = genTokens.size();
-        double decodeMs = o.optDouble("decode_ms", 0);
-        totalDecodeMs += decodeMs;
-        if (stream != null) {
-            String fin = stream.finish();
-            if (!fin.isEmpty()) roundRaw.append(fin);
-        }
-        int forwarded = pos >= 0 ? Math.max(0, Math.min(genCount, pos - convTokens.size())) : Math.max(0, genCount - 1);
-        int accepted = genCount;
-        if (acceptCount > 0) accepted = Math.min(accepted, acceptCount);
-        if (forwarded > accepted) {
-            engine.truncate(convTokens.size() + accepted);
-        }
-        int keepKv = Math.min(forwarded, accepted);
-        List<Integer> acceptedGen = new ArrayList<>(genTokens.subList(0, accepted));
-        kvTokens.clear();
-        kvTokens.addAll(convTokens);
-        for (int i = 0; i < keepKv; i++) kvTokens.add(genTokens.get(i));
-
-        final String rawThisRound = roundRaw.toString();
-
-        if (pendingToolName != null && round < MAX_ROUNDS && !stopRequested) {
-            final String tname = pendingToolName;
-            final String targs = pendingToolArgs;
-            pendingToolName = null;
-            pendingToolArgs = null;
-            acceptCount = -1;
-            stoppingForTool = false;
-            freezeRound();
-            // assistant turn with the tool call is part of the conversation
-            transcript.add("Assistant: " + rawThisRound.trim() + "<|eot_id|>");
-            convTokens.addAll(acceptedGen);
-            if (convTokens.isEmpty() || convTokens.get(convTokens.size() - 1) != Tokenizer.EOT) convTokens.add(Tokenizer.EOT);
-            ui.onTool(tname, targs, "", true);
-            new Thread(() -> {
-                String res;
-                try {
-                    res = Tools.run(tname, targs);
-                } catch (Throwable t) {
-                    res = "error: " + t;
-                }
-                final String result = res == null ? "" : res;
-                ui.onSitesChanged();
-                ui.onTool(tname, targs, result, false);
-                if (stopRequested) {
-                    busy = false;
-                    ui.onTurnDone(totalGenTokens, totalDecodeMs > 0 ? totalGenTokens * 1000.0 / totalDecodeMs : 0, round);
-                    return;
-                }
-                String clipped = result.length() > 1700 ? result.substring(0, 1700) + " …[truncated]" : result;
-                transcript.add("Tool: " + clipped + "<|eot_id|>");
-                appendEncoded("Tool: " + clipped + "<|eot_id|>");
-                appendEncoded("Assistant: ");
-                round++;
-                startGeneration();
-            }, "bitnet-tool").start();
-        } else {
-            // finalize this assistant message
-            freezeRound();
-            convTokens.addAll(acceptedGen);
-            if (convTokens.isEmpty() || convTokens.get(convTokens.size() - 1) != Tokenizer.EOT) convTokens.add(Tokenizer.EOT);
-            transcript.add("Assistant: " + rawThisRound.replace("</tool>", "").trim() + "<|eot_id|>");
-            busy = false;
-            stopRequested = false;
-            double avg = totalDecodeMs > 0 ? totalGenTokens * 1000.0 / totalDecodeMs : 0;
-            ui.onTurnDone(totalGenTokens, avg, round);
-        }
+    private void finish(String error) {
+        Chat.Message m = msg;
+        m.text = m.text.trim();
+        m.error = error;
+        m.stopped = stopped;
+        if (before.isEmpty() && m.reasoning.isEmpty() && !gen.isEmpty() && raw.indexOf("<tool") < 0) exact.put(m, gen);
+        msg = null;
+        busy = false;
+        chat.updated = System.currentTimeMillis();
+        ui.onFinished(m);
     }
 }

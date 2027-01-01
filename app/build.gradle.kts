@@ -11,13 +11,13 @@ android {
         applicationId = "com.bitnet.android"
         minSdk = 31
         targetSdk = 35
-        versionCode = 35
-        versionName = "0.35-w2"
+        versionCode = 36
+        versionName = "1.0"
 
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_static")
-                cppFlags += listOf("-O2", "-fno-exceptions", "-fno-rtti")
+                targets += "bitnet_engine"
             }
         }
         ndk {
@@ -43,6 +43,8 @@ android {
         }
     }
 
+    testOptions { unitTests.isIncludeAndroidResources = true }
+
     signingConfigs {
         create("stable") {
             storeFile = file("../keystore/bitnet-debug.p12")
@@ -65,4 +67,6 @@ android {
 
 dependencies {
     implementation("org.mozilla:rhino:1.7.15")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

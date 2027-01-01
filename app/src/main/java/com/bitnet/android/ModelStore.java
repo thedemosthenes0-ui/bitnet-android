@@ -36,11 +36,25 @@ public class ModelStore {
     public static File tokenizerConfigFile(Context c) { return new File(dir(c), TOKENIZER_CONFIG_FILE); }
     public static File configFile(Context c) { return new File(dir(c), CONFIG_FILE); }
 
+    private static final String CACHE = "v2"; // change together with the graphs in bitnet_engine.cpp
+
+    /** Networks compiled for this phone's NPU. */
     public static File cacheDir(Context c) {
-        File ext = c.getExternalFilesDir(null);
-        File d = new File(ext, "npu_cache/v1");
-        if (!d.exists()) d.mkdirs();
+        File d = new File(c.getExternalFilesDir(null), "npu_cache/" + CACHE);
+        d.mkdirs();
         return d;
+    }
+
+    /** Removes compiled networks of older app versions (about 2 GB); called once the current ones work. */
+    public static void deleteOldCaches(Context c) {
+        File[] fs = new File(c.getExternalFilesDir(null), "npu_cache").listFiles();
+        if (fs != null) for (File f : fs) if (!f.getName().equals(CACHE)) deleteTree(f);
+    }
+
+    private static void deleteTree(File f) {
+        File[] fs = f.listFiles();
+        if (fs != null) for (File x : fs) deleteTree(x);
+        f.delete();
     }
 
     public static boolean modelReady(Context c) {

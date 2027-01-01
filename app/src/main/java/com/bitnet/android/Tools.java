@@ -18,7 +18,6 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -27,32 +26,15 @@ import java.util.regex.Pattern;
 public class Tools {
     public static final String UA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
-    public static class Site {
-        public final String type;   // "search" or "page"
-        public final String title;
-        public final String url;
-        public final String snippet;
-        public final String time;
-        public Site(String type, String title, String url, String snippet, String time) {
-            this.type = type; this.title = title; this.url = url; this.snippet = snippet; this.time = time;
-        }
-    }
-
-    public static final List<Site> sites = Collections.synchronizedList(new ArrayList<>());
-
-    public static String nowTime() {
-        java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US);
-        return f.format(new java.util.Date());
-    }
-
-    public static void addSite(String type, String title, String url, String snippet) {
-        String sn = snippet == null ? "" : snippet.trim();
+    private static void addSite(Chat.Step step, String title, String url, String snippet) {
+        String sn = snippet == null ? "" : snippet.replaceAll("\\s+", " ").trim();
         if (sn.length() > 220) sn = sn.substring(0, 220) + "…";
-        sites.add(0, new Site(type, title == null ? "" : title, url == null ? "" : url, sn, nowTime()));
-        while (sites.size() > 200) sites.remove(sites.size() - 1);
+        step.sites.add(new Chat.Site(title == null ? "" : title, url == null ? "" : url, sn));
     }
 
-    public static String run(String name, String argsJson) {
+    /** Runs step.tool with step.args; pages that were found or read are added to step.sites. */
+    public static String run(Chat.Step step) {
+        String name = step.tool, argsJson = step.args;
         try {
             JSONObject a = null;
             try { a = new JSONObject(argsJson.trim()); } catch (Throwable ignored) {}
@@ -60,12 +42,12 @@ public class Tools {
                 String q = a != null ? a.optString("query", "") : argsJson.trim();
                 if (q.isEmpty() && a != null) q = a.optString("q", "");
                 if (q.isEmpty()) q = argsJson.trim();
-                return webSearch(q);
+                return webSearch(step, q);
             } else if ("web_fetch".equals(name)) {
                 String u = a != null ? a.optString("url", "") : argsJson.trim();
                 if (u.isEmpty() && a != null) u = a.optString("href", "");
                 if (u.isEmpty()) u = argsJson.trim();
-                return webFetch(u);
+                return webFetch(step, u);
             } else if ("run_code".equals(name)) {
                 String c = null;
                 if (a != null) c = a.optString("code", null);
@@ -80,8 +62,7 @@ public class Tools {
             }
             return "error: unknown tool \"" + name + "\". Available tools: web_search, web_fetch, run_code.";
         } catch (Throwable t) {
-            String m = t.getMessage();
-            return "error: " + (m == null ? t.toString() : m);
+            return "error: " + reason(t);
         }
     }
 
@@ -101,11 +82,7 @@ public class Tools {
                 String loc = c.getHeaderField("Location");
                 c.disconnect();
                 if (loc == null) throw new IOException("redirect without location");
-                if (loc.startsWith("/")) {
-                    URL base = url;
-                    loc = base.getProtocol() + "://" + base.getHost() + loc;
-                }
-                url = new URL(loc);
+                url = new URL(url, loc);
                 continue;
             }
             if (code < 200 || code >= 300) {
@@ -133,131 +110,90 @@ public class Tools {
     }
 
     // ------------------------------------------------------------------ search
-    private static String webSearch(String query) {
-        String enc = URLEncoder.encode(query);
-        String ddgUrl = "https://duckduckgo.com/?q=" + enc;
-        String result = null;
-        String via = "DuckDuckGo";
+    private static String webSearch(Chat.Step step, String query) {
+        String enc;
+        try { enc = URLEncoder.encode(query, "UTF-8"); } catch (Exception e) { return "error: " + e; }
+        String result = "";
+        Throwable last = null;
         try {
-            String html = readBody(open("https://lite.duckduckgo.com/lite/?q=" + enc, 12000, 20000), 900000);
-            result = parseDdgLite(html);
-        } catch (Throwable ignored) {}
-        if (result == null || result.isEmpty()) {
+            result = parseDdg(step, readBody(open("https://lite.duckduckgo.com/lite/?q=" + enc, 10000, 15000), 900000), LITE_LINK, LITE_SNIPPET);
+        } catch (Throwable t) { last = t; }
+        if (result.isEmpty()) {
             try {
-                String html = readBody(open("https://html.duckduckgo.com/html/?q=" + enc, 12000, 20000), 900000);
-                result = parseDdgHtml(html);
-            } catch (Throwable ignored) {}
+                result = parseDdg(step, readBody(open("https://html.duckduckgo.com/html/?q=" + enc, 10000, 15000), 900000), HTML_LINK, HTML_SNIPPET);
+            } catch (Throwable t) { last = t; }
         }
-        if (result == null || result.isEmpty()) {
-            try {
-                result = wikiSearch(query);
-                via = "Wikipedia";
-            } catch (Throwable ignored) {}
+        if (result.isEmpty()) {
+            try { result = wikiSearch(step, query); last = null; } catch (Throwable t) { last = t; }
         }
-        if (result == null || result.isEmpty()) {
-            addSite("search", "Search: " + query, ddgUrl, "no results");
-            return "No search results found for: " + query;
-        }
-        addSite("search", "Search: " + query, ddgUrl, via + " · " + result.replace('\n', ' '));
-        return result;
+        if (!result.isEmpty()) return result;
+        return last != null ? "error: search failed, " + reason(last) : "No results for: " + query;
+    }
+
+    static String reason(Throwable t) {
+        if (t instanceof java.net.UnknownHostException || t instanceof java.net.ConnectException) return "no internet connection";
+        if (t instanceof java.net.SocketTimeoutException) return "the site did not answer in time";
+        return t.getMessage() == null ? t.toString() : t.getMessage();
     }
 
     private static String stripTags(String s) {
         return decodeEntities(s.replaceAll("<[^>]+>", "")).replaceAll("\\s+", " ").trim();
     }
 
-    private static String parseDdgLite(String html) {
-        List<String> links = new ArrayList<>();
-        List<String> titles = new ArrayList<>();
-        List<String> snippets = new ArrayList<>();
-        Matcher m = Pattern.compile("href=\"([^\"]+)\"[^>]*class='result-link'[^>]*>(.*?)</a>", Pattern.DOTALL).matcher(html);
+    static final Pattern LITE_LINK = Pattern.compile("href=\"([^\"]+)\"[^>]*class='result-link'[^>]*>(.*?)</a>", Pattern.DOTALL);
+    static final Pattern LITE_SNIPPET = Pattern.compile("<td class='result-snippet'>(.*?)</td>", Pattern.DOTALL);
+    private static final Pattern HTML_LINK = Pattern.compile("class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL);
+    private static final Pattern HTML_SNIPPET = Pattern.compile("class=\"result__snippet\"[^>]*>(.*?)</a>", Pattern.DOTALL);
+
+    static String parseDdg(Chat.Step step, String html, Pattern link, Pattern snippet) {
+        List<String[]> hits = new ArrayList<>();
+        Matcher m = link.matcher(html), sm = snippet.matcher(html);
         while (m.find()) {
             String href = decodeEntities(m.group(1));
-            if (href.contains("uddg=")) {
-                try {
-                    int i = href.indexOf("uddg=");
-                    String u = href.substring(i + 5);
-                    int amp = u.indexOf('&');
-                    if (amp >= 0) u = u.substring(0, amp);
-                    href = URLDecoder.decode(u, "UTF-8");
-                } catch (Throwable ignored) {}
+            int i = href.indexOf("uddg=");
+            if (i >= 0) {
+                String u = href.substring(i + 5);
+                int amp = u.indexOf('&');
+                try { href = URLDecoder.decode(amp >= 0 ? u.substring(0, amp) : u, "UTF-8"); } catch (Exception ignored) {}
             } else if (href.startsWith("//")) {
                 href = "https:" + href;
             }
-            links.add(href);
-            titles.add(stripTags(m.group(2)));
+            String sn = sm.find() ? stripTags(sm.group(1)) : "";
+            if (href.contains("duckduckgo.com/y.js")) continue; // adverts
+            hits.add(new String[]{stripTags(m.group(2)), href, sn});
         }
-        Matcher sm = Pattern.compile("<td class='result-snippet'>(.*?)</td>", Pattern.DOTALL).matcher(html);
-        while (sm.find()) snippets.add(stripTags(sm.group(1)));
-        if (links.isEmpty()) return null;
+        return format(step, hits);
+    }
+
+    /** Numbered list for the model, sites for the screen. */
+    private static String format(Chat.Step step, List<String[]> hits) {
         StringBuilder sb = new StringBuilder();
-        int n = Math.min(6, links.size());
-        int total = 0;
-        for (int i = 0; i < n; i++) {
-            String sn = i < snippets.size() ? snippets.get(i) : "";
-            String line = (i + 1) + ". " + titles.get(i) + "\n   " + links.get(i) + "\n   " + sn + "\n";
-            if (total + line.length() > 1700) break;
+        for (int i = 0; i < hits.size() && i < 5; i++) {
+            String[] h = hits.get(i);
+            String line = (i + 1) + ". " + h[0] + "\n" + h[1] + "\n" + h[2] + "\n";
+            if (sb.length() > 0 && sb.length() + line.length() > 1900) break;
             sb.append(line);
-            total += line.length();
+            addSite(step, h[0], h[1], h[2]);
         }
         return sb.toString().trim();
     }
 
-    private static String parseDdgHtml(String html) {
-        List<String> links = new ArrayList<>();
-        List<String> titles = new ArrayList<>();
-        List<String> snippets = new ArrayList<>();
-        Matcher m = Pattern.compile("class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL).matcher(html);
-        while (m.find()) {
-            String href = decodeEntities(m.group(1));
-            if (href.contains("uddg=")) {
-                try {
-                    int i = href.indexOf("uddg=");
-                    String u = href.substring(i + 5);
-                    int amp = u.indexOf('&');
-                    if (amp >= 0) u = u.substring(0, amp);
-                    href = URLDecoder.decode(u, "UTF-8");
-                } catch (Throwable ignored) {}
-            } else if (href.startsWith("//")) {
-                href = "https:" + href;
-            }
-            links.add(href);
-            titles.add(stripTags(m.group(2)));
-        }
-        Matcher sm = Pattern.compile("class=\"result__snippet\"[^>]*>(.*?)</a>", Pattern.DOTALL).matcher(html);
-        while (sm.find()) snippets.add(stripTags(sm.group(1)));
-        if (links.isEmpty()) return null;
-        StringBuilder sb = new StringBuilder();
-        int n = Math.min(6, links.size());
-        int total = 0;
-        for (int i = 0; i < n; i++) {
-            String sn = i < snippets.size() ? snippets.get(i) : "";
-            String line = (i + 1) + ". " + titles.get(i) + "\n   " + links.get(i) + "\n   " + sn + "\n";
-            if (total + line.length() > 1700) break;
-            sb.append(line);
-            total += line.length();
-        }
-        return sb.toString().trim();
-    }
-
-    private static String wikiSearch(String query) throws Exception {
+    private static String wikiSearch(Chat.Step step, String query) throws Exception {
         String enc = URLEncoder.encode(query);
         String json = readBody(open("https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + enc + "&srlimit=5&format=json&utf8=1", 12000, 20000), 400000);
         JSONObject root = new JSONObject(json);
         JSONArray arr = root.getJSONObject("query").getJSONArray("search");
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < Math.min(5, arr.length()); i++) {
+        List<String[]> hits = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
             JSONObject r = arr.getJSONObject(i);
             String title = r.getString("title");
-            String sn = stripTags(r.optString("snippet", ""));
-            String url = "https://en.wikipedia.org/wiki/" + URLEncoder.encode(title.replace(' ', '_')).replace("%3A", ":");
-            sb.append(i + 1).append(". ").append(title).append("\n   ").append(url).append("\n   ").append(sn).append("\n");
+            hits.add(new String[]{title, "https://en.wikipedia.org/wiki/" + URLEncoder.encode(title.replace(' ', '_'), "UTF-8").replace("%3A", ":"), stripTags(r.optString("snippet", ""))});
         }
-        return sb.toString().trim();
+        return format(step, hits);
     }
 
     // ------------------------------------------------------------------ fetch
-    private static String webFetch(String urlStr) {
+    private static String webFetch(Chat.Step step, String urlStr) {
         String u = urlStr.trim();
         if (u.isEmpty()) return "error: empty url";
         if (!u.startsWith("http://") && !u.startsWith("https://")) {
@@ -296,14 +232,13 @@ public class Tools {
             }
             if (title.isEmpty()) title = finalUrl;
             if (text.length() > 2400) text = text.substring(0, 2400) + " …[truncated]";
-            addSite("page", title, finalUrl, text);
+            addSite(step, title, finalUrl, text);
             StringBuilder sb = new StringBuilder();
             if (!title.isEmpty()) sb.append("# ").append(title).append("\n");
             sb.append("URL: ").append(finalUrl).append("\n\n").append(text);
             return sb.toString();
         } catch (Throwable t) {
-            String msg = t.getMessage();
-            return "error fetching " + u + ": " + (msg == null ? t.toString() : msg);
+            return "error: could not open " + u + ", " + reason(t);
         }
     }
 
@@ -345,15 +280,15 @@ public class Tools {
                 out.append("=> ").append(rs).append('\n');
             }
             String s = out.toString().trim();
-            if (s.isEmpty()) s = "(no output)";
+            if (s.isEmpty()) s = "(no output: use print)";
             if (s.length() > 2200) s = s.substring(0, 2200) + " …[truncated]";
-            return "JavaScript output:\n" + s;
+            return s;
         } catch (Throwable t) {
             String msg = t.getMessage();
             String s = out.toString().trim();
             String err = (msg == null ? t.toString() : msg);
             if (err.length() > 400) err = err.substring(0, 400);
-            return "JavaScript error: " + err + (s.isEmpty() ? "" : "\npartial output:\n" + s);
+            return "error: " + err + (s.isEmpty() ? "" : "\npartial output:\n" + s);
         } finally {
             if (cx != null) Context.exit();
         }

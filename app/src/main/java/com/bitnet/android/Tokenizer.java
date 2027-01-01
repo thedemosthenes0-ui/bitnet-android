@@ -178,6 +178,9 @@ public class Tokenizer {
         return arr;
     }
 
+    /** Plain text: "<|eot_id|>" and friends inside it stay text and cannot end or forge a turn. */
+    public void encodeText(String text, List<Integer> out) { encodeOrdinary(text, out); }
+
     private void encodeOrdinary(String text, List<Integer> out) {
         if (text.isEmpty()) return;
         int len = text.length();
