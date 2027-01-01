@@ -45,14 +45,14 @@ class BitNet:
         for l, p in enumerate(s.lay):
             h, sc = a8(rms(x, p['n1']))
             y = F.linear(h, p['qkv']).float() * sc * p['sc']
-            q = s.rope(y[..., :2560].view(B, T, 20, 128).transpose(1, 2), pos)
-            k = s.rope(y[..., 2560:3200].view(B, T, 5, 128).transpose(1, 2), pos)
-            v = y[..., 3200:].view(B, T, 5, 128).transpose(1, 2).half()
+            q = s.rope(y[..., :2560].reshape(B, T, 20, 128).transpose(1, 2), pos)
+            k = s.rope(y[..., 2560:3200].reshape(B, T, 5, 128).transpose(1, 2), pos)
+            v = y[..., 3200:].reshape(B, T, 5, 128).transpose(1, 2).half()
             if cache is not None:
                 cache[0][l][:, :, at:at + T] = k; cache[1][l][:, :, at:at + T] = v
                 k, v = cache[0][l][:, :, :at + T], cache[1][l][:, :, :at + T]
             # the 4 query heads that share a key head become extra query rows: no copy of K and V
-            a = F.scaled_dot_product_attention(q.reshape(B, 5, 4 * T, 128), k, v, attn_mask=m4).view(B, 20, T, 128).transpose(1, 2).reshape(B, T, 2560)
+            a = F.scaled_dot_product_attention(q.reshape(B, 5, 4 * T, 128), k, v, attn_mask=m4).reshape(B, 20, T, 128).transpose(1, 2).reshape(B, T, 2560)
             h, sc = a8(rms(a, p['n2'])); x = x + F.linear(h, p['o'][0]).float() * sc * p['o'][1]
             h, sc = a8(rms(x, p['n3'])); u = F.linear(h, p['gu']).float() * sc
             u = F.relu(u[..., :6912]) ** 2 * u[..., 6912:] * p['sgu']

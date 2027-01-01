@@ -17,7 +17,7 @@ class Layer(nn.Module):
         for m in (s.o, s.dn): nn.init.zeros_(m.weight)
     def split(s, x, rot):
         B, T, _ = x.shape; h = norm(x) * s.n1
-        q = s.q(h).view(B, T, s.nh, s.hd).transpose(1, 2); k, v = s.kv(h).view(B, T, 2, s.nk, s.hd).permute(2, 0, 3, 1, 4)
+        q = s.q(h).reshape(B, T, s.nh, s.hd).transpose(1, 2); k, v = s.kv(h).reshape(B, T, 2, s.nk, s.hd).permute(2, 0, 3, 1, 4)
         return rot(q), rot(k), v
     def rest(s, x, a):
         x = x + s.o(a); h = norm(x) * s.n2
@@ -55,7 +55,7 @@ class Draft(nn.Module):
                     a = F.scaled_dot_product_attention(q.reshape(B, L.nk, g * T, L.hd), k, v, attn_mask=m0[:, None].repeat(1, 1, g, 1))
                 else:
                     k0, v0, ks, vs = ctx[li]; ks.append(k); vs.append(v); Q = q.reshape(B, L.nk, g, T, L.hd)
-                    s0 = (Q.reshape(B, L.nk, g * T, L.hd) @ k0.transpose(2, 3)).view(B, L.nk, g, T, T).float().masked_fill(~m0[:, None, None], -1e9)
+                    s0 = (Q.reshape(B, L.nk, g * T, L.hd) @ k0.transpose(2, 3)).reshape(B, L.nk, g, T, T).float().masked_fill(~m0[:, None, None], -1e9)
                     KS, VS = torch.stack(ks, 3), torch.stack(vs, 3)  # [B,nk,T,j,hd]: what this very start has drafted so far
                     s1 = torch.einsum('bngtd,bntjd->bngtj', Q, KS).float()
                     p = (torch.cat([s0, s1], -1) / L.hd ** .5).softmax(-1).to(v0.dtype)

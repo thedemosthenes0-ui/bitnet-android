@@ -59,8 +59,8 @@ def work(rank, n, path, pr):
             h, _ = m.forward(i, torch.arange(T, device=dev)[None], torch.ones(T, T, dtype=torch.bool, device=dev).tril()[None, None])
             lo = F.linear(h, m.E).float()[0]; am = lo.argmax(-1).tolist()
             print('CHECK nll', -lo.log_softmax(-1)[:-1].gather(1, i[0, 1:, None]).mean().item(), 'argmax agree', sum(a == b for a, b in zip(am, ref['argmax'])), '/', T, flush=True)
-        except Exception as e: print('check failed', repr(e), flush=True)
-    B, NEW = 128, 320; pr = pr[rank::n]; pr = pr[::-1] if J.get('reverse') else pr; W = 40 * B; toks, lens, plen, temps = [], [], [], []; total = 0; step_t = 0; bi = 0
+        except Exception as e: print('check failed', repr(e), flush=True); raise
+    B, NEW = 128, 320; pr = pr[J.get('part', 0) * n + rank::n * J.get('parts', 1)]; W = 40 * B; toks, lens, plen, temps = [], [], [], []; total = 0; step_t = 0; bi = 0
     order = []
     for a in range(0, len(pr) - W, W): c = sorted(pr[a:a + W], key=len); g = [c[i:i + B] for i in range(0, W, B)]; random.Random(a).shuffle(g); order += g
     while time.time() - t0 < MIN * 60 and bi < len(order):
