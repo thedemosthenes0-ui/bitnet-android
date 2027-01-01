@@ -1241,7 +1241,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
                 const float* q = row + hd * HD;
                 float maxs = -1e30f;
                 for (int t = 0; t < len; ++t) {
-                    float dot = dot_f32_s(q, kc + (size_t)t * KVDIM + kvo, HD, KVDIM) * ATTN_SCALE;
+                    float dot = dot_f32(q, kc + (size_t)t * KVDIM + kvo, HD) * ATTN_SCALE;
                     sc[t] = dot;
                     if (dot > maxs) maxs = dot;
                 }
