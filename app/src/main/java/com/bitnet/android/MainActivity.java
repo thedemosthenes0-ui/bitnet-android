@@ -83,6 +83,7 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
     private TextView curToolStatus, curToolResult;
     private final ArrayDeque<Long> tokTimes = new ArrayDeque<>();
     private String lastRateText = "";
+    private String lastPerf = "";
 
     // sites panel
     private LinearLayout sitesList;
@@ -790,7 +791,8 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
             if (tvFooter != null) {
                 int steps = rounds + 1;
                 String dbg = harness != null ? " · " + harness.debugPromptInfo() : "";
-                tvFooter.setText(tokens + " tokens · " + lastRateText + " · " + steps + (steps == 1 ? " step" : " steps") + dbg);
+                String pf = lastPerf.isEmpty() ? "" : " · " + lastPerf;
+                tvFooter.setText(tokens + " tokens · " + lastRateText + " · " + steps + (steps == 1 ? " step" : " steps") + dbg + pf);
             }
             scrollToBottom();
         });
@@ -1109,6 +1111,11 @@ public class MainActivity extends Activity implements EngineClient.Listener, Age
 
     // EngineClient.Listener — called on the engine reader thread
     @Override public void onEvent(String ev, JSONObject o) {
+        if ("perf".equals(ev)) {
+            lastPerf = "io=" + o.optString("io") + " comp=" + o.optString("comp") + " lm=" + o.optString("lm")
+                    + " fwd=" + o.optString("fwd") + " calls=" + o.optInt("calls");
+            return;
+        }
         if ("tok".equals(ev) || "done".equals(ev)) {
             if (harness != null) harness.onEvent(ev, o);
             return;

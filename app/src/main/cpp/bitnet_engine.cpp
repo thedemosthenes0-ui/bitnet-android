@@ -577,10 +577,18 @@ static void net_release(NpuNet& n) {
     n.exec = n.comp = n.model = nullptr;
 }
 
+static double g_p_io = 0, g_p_comp = 0, g_p_lm = 0, g_p_fwd = 0;
+static int g_p_calls = 0;
 static inline bool net_run(NpuNet& n) {
+    double a = now_ms();
     int rc = g_api.execSetInput(n.exec, 0, nullptr, n.in.data(), n.in.size() * 2);
     if (rc == 0) rc = g_api.execSetOutput(n.exec, 0, nullptr, n.out.data(), n.out.size() * 2);
+    double b = now_ms();
     if (rc == 0) rc = g_api.execCompute(n.exec);
+    double c = now_ms();
+    g_p_io += b - a;
+    g_p_comp += c - b;
+    g_p_calls++;
     return rc == 0;
 }
 
@@ -1132,6 +1140,7 @@ static bool forward_chunk(int ntok, const int* tokenIds, int pos0, float* logits
     }
     // final norm on the last token row
     int last = ntok - 1;
+    double tlm = now_ms();
     {
         float tmp[HIDDEN];
         rmsnorm(w.x.data() + (size_t)last * HIDDEN, g_final_norm.data(), tmp, HIDDEN);
@@ -1139,6 +1148,7 @@ static bool forward_chunk(int ntok, const int* tokenIds, int pos0, float* logits
     }
     if (!net_run(g_lmhead)) return false;
     for (int v = 0; v < VOCAB; ++v) logitsOut[v] = h2f(g_lmhead.out[v]);
+    g_p_lm += now_ms() - tlm;
     return true;
 }
 
@@ -1325,6 +1335,10 @@ static bool run_gen(const std::string& line) {
     double lastTokStart = genStart;
     std::string reason = "max";
     int curLogitsValid = haveLogits ? 1 : 0;
+    // decode-phase profiling accumulators
+    g_p_io = g_p_comp = g_p_lm = g_p_fwd = 0;
+    g_p_calls = 0;
+    int decodeFwd = 0;
     while (generated < maxNew) {
         if (g_stopReq.load()) { reason = "stop"; break; }
         if (!curLogitsValid) { ev("{\"ev\":\"error\",\"msg\":\"no logits\"}"); return false; }
@@ -1341,12 +1355,19 @@ static bool run_gen(const std::string& line) {
         if (generated >= maxNew) break;
         if (g_pos + 1 >= g_ctx) { reason = "ctx"; break; }
         // forward this token to get next logits
+        double tf = now_ms();
         if (!forward_chunk(1, &id, g_pos, logits)) {
             ev("{\"ev\":\"error\",\"msg\":\"NPU compute failed during decode\"}");
             return false;
         }
+        g_p_fwd += now_ms() - tf;
+        decodeFwd++;
         g_pos += 1;
         curLogitsValid = 1;
+    }
+    if (decodeFwd > 0) {
+        ev("{\"ev\":\"perf\",\"n\":%d,\"calls\":%d,\"io\":%.2f,\"comp\":%.2f,\"lm\":%.2f,\"fwd\":%.2f}",
+           decodeFwd, g_p_calls, g_p_io / decodeFwd, g_p_comp / decodeFwd, g_p_lm / decodeFwd, g_p_fwd / decodeFwd);
     }
     double total = now_ms() - t0;
     double tokMs = generated > 0 ? (lastTokStart - genStart) : 0.0;
