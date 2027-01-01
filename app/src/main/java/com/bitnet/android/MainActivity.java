@@ -49,7 +49,7 @@ public class MainActivity extends Activity implements AgentHarness.Ui, EngineCli
             {"Explain something", "Explain how a neural processing unit differs from a GPU, in simple terms."},
             {"Write code", "Write a Python function that finds the longest word in a sentence."},
             {"Draft a message", "Draft a short, polite message asking a colleague to move our meeting to tomorrow."},
-            {"Look something up", "Search the web for today's top technology news and summarise it."}};
+            {"Look something up", "Search the web for today's top technology news."}};
 
     private enum State { STARTING, COMPILING, READY, FAILED }
 

@@ -2,6 +2,8 @@
 
 ## 1.0 (36), 2027-01-01
 
+Measured on a Xiaomi 17T Pro, hot and busy: 45 to 55 ms per token at any context length in the benchmark (was 88 to 124), about 14 tok/s in a live chat at low battery. 188 of 188 tokens match the CPU reference. First start after the update compiles for about 3 minutes, later starts take about 10 s.
+
 Engine
 - New graphs: six whole layers per NPU call, attention included. A token takes 6 calls instead of 121.
 - The KV cache and all inputs and outputs live in memory shared with the NPU and are bound once, so nothing is copied.
@@ -12,6 +14,7 @@ Engine
 
 App
 - New screens: chat with markdown, code blocks and tables; chat history; settings; sources; model download.
+- The web tools are used when the message clearly asks for them (a link, "search", "latest", "weather"), and the model gets example turns instead of a description. "hello" no longer starts a search.
 - You can write while the NPU is being prepared. The message is queued.
 - Stop, answer again, edit and resend, copy, share text into the app.
 - If the engine stops, it is started again by itself.
