@@ -450,8 +450,8 @@ static int g_boost = 100;    // 0..100
 static int g_opt_rc = -99, g_pref_rc = -99, g_prio_rc = -99, g_boost_rc = -99;
 // Weight format: 0=int8 per-channel (QUANT8_SYMM_PER_CHANNEL), 1=w4 (QUANT4_SYMM
 // per-tensor, weights still passed as unpacked int8 bytes), 2=probe raw type id.
-static int g_wformat = 0;
-static int g_probe_type = 0;
+static int g_wformat = 2;      // default: 2-bit symmetric per-tensor (QUANT2_SYMM, 9016)
+static int g_probe_type = 9016;
 static int g_w4_mix = -1; // >=0: layers [0, g_w4_mix) use w4, rest stay int8
 static int g_layer_from = 0, g_layer_to = -1; // load loop range (for chunked precompile)
 static bool g_nolm = false;
@@ -1159,16 +1159,22 @@ struct NpuBackend : Backend {
         double tr0 = now_ms();
         if (!net_run(n)) return false;
         if (which >= 0 && which < 4) g_p_cat[which] += now_ms() - tr0;
-        // copy logical columns only (n.N may be padded larger than N)
+        // copy logical columns only (n.N may be padded larger than N), fuse f16->f32 with rescale
         double tq = now_ms();
-        for (int b = 0; b < B; ++b) {
-            f16_to_f32_row(n.out.data() + (size_t)b * n.N, N, out + (size_t)b * N);
-        }
-        if (!f.rescale.empty()) {
+        if (f.rescale.empty()) {
+            for (int b = 0; b < B; ++b) f16_to_f32_row(n.out.data() + (size_t)b * n.N, N, out + (size_t)b * N);
+        } else {
             const float* rs = f.rescale.data();
             for (int b = 0; b < B; ++b) {
-                float* row = out + (size_t)b * N;
-                for (int i = 0; i < N; ++i) row[i] *= rs[i];
+                const uint16_t* src = n.out.data() + (size_t)b * n.N;
+                float* dst = out + (size_t)b * N;
+                int i = 0;
+                for (; i + 7 < N; i += 8) {
+                    float16x8_t h = vld1q_f16((const __fp16*)(src + i));
+                    vst1q_f32(dst + i, vmulq_f32(vcvt_f32_f16(vget_low_f16(h)), vld1q_f32(rs + i)));
+                    vst1q_f32(dst + i + 4, vmulq_f32(vcvt_f32_f16(vget_high_f16(h)), vld1q_f32(rs + i + 4)));
+                }
+                for (; i < N; ++i) dst[i] = h2f(src[i]) * rs[i];
             }
         }
         g_p_post += now_ms() - tq;
@@ -1248,6 +1254,18 @@ static inline float dot_f32_s(const float* a, const float* b, int n, int stride)
 }
 static Work g_work;
 
+// fast expf for softmax (x <= 0); ~1e-4 relative error, no libm call
+static inline float fast_expf(float x) {
+    if (x < -20.f) return 0.f;
+    float y = x * 1.44269504f;
+    float n = floorf(y);
+    float f = y - n;
+    float p = 1.0f + f * (0.69314718f + f * (0.24022650f + f * (0.05550411f + f * (0.00961813f + f * 0.00133336f))));
+    union { float fv; uint32_t u; } sc;
+    sc.u = (uint32_t)((int)n + 127) << 23;
+    return p * sc.fv;
+}
+
 static void work_init(int B) {
     g_work.B = B;
     g_work.x.resize((size_t)B * HIDDEN);
@@ -1276,7 +1294,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
     // input norm
     for (int b = 0; b < B; ++b) rmsnorm(x + (size_t)b * HIDDEN, ln.in_norm.data(), h + (size_t)b * HIDDEN, HIDDEN);
     // qkv
-    if (!bk.fc(l, 0, h, B, w.qkv.data())) return false;
+    if (!bk.fc(l, 0, h, validB, w.qkv.data())) return false;
     // rope + kv store (only valid rows); KV cache is fp32
     double tatt = now_ms();
     float* kc = g_kcache.data() + (size_t)l * g_ctx * KVDIM;
@@ -1311,7 +1329,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
                 }
                 float sum = 0.f;
                 for (int t = 0; t < len; ++t) {
-                    float e = expf(sc[t] - maxs);
+                    float e = fast_expf(sc[t] - maxs);
                     sc[t] = e;
                     sum += e;
                 }
@@ -1337,7 +1355,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
         float* a = w.attn.data() + (size_t)b * HIDDEN;
         rmsnorm(a, ln.attn_sub.data(), a, HIDDEN);
     }
-    if (!bk.fc(l, 1, w.attn.data(), B, w.o2.data())) return false;
+    if (!bk.fc(l, 1, w.attn.data(), validB, w.o2.data())) return false;
     for (int b = 0; b < validB; ++b) {
         float* xr = x + (size_t)b * HIDDEN;
         const float* dr = w.o2.data() + (size_t)b * HIDDEN;
@@ -1345,7 +1363,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
     }
     // mlp
     for (int b = 0; b < validB; ++b) rmsnorm(x + (size_t)b * HIDDEN, ln.post_norm.data(), h + (size_t)b * HIDDEN, HIDDEN);
-    if (!bk.fc(l, 2, h, B, w.gu.data())) return false;
+    if (!bk.fc(l, 2, h, validB, w.gu.data())) return false;
     for (int b = 0; b < validB; ++b) {
         const float* gate = w.gu.data() + (size_t)b * FFNN;
         const float* up = gate + INTER;
@@ -1357,7 +1375,7 @@ static bool layer_forward(int l, int validB, int pos0, Backend& bk) {
         }
         rmsnorm(act, ln.ffn_sub.data(), act, INTER);
     }
-    if (!bk.fc(l, 3, w.act.data(), B, w.o2.data())) return false;
+    if (!bk.fc(l, 3, w.act.data(), validB, w.o2.data())) return false;
     for (int b = 0; b < validB; ++b) {
         float* xr = x + (size_t)b * HIDDEN;
         const float* dr = w.o2.data() + (size_t)b * HIDDEN;
