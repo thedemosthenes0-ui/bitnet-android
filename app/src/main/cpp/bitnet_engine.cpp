@@ -224,6 +224,7 @@ struct NApi {
     int (*compGetNetworkSize)(void*, size_t*) = nullptr;
     int (*compStoreNetwork)(void*, void*, size_t) = nullptr;
     int (*modelRestore)(void**, void**, const void*, size_t) = nullptr;
+    int (*compSetCaching)(void*, const char*, const uint8_t*) = nullptr;
     int (*execCreate)(void*, void**) = nullptr;
     void (*execFree)(void*) = nullptr;
     int (*execSetInput)(void*, int32_t, const void*, const void*, size_t) = nullptr;
@@ -265,6 +266,7 @@ static bool api_load(NApi& a) {
     LOAD(compGetNetworkSize, "NeuronCompilation_getCompiledNetworkSize");
     LOAD(compStoreNetwork, "NeuronCompilation_storeCompiledNetwork");
     LOAD(modelRestore, "NeuronModel_restoreFromCompiledNetwork");
+    a.compSetCaching = reinterpret_cast<decltype(a.compSetCaching)>(dlsym(h, "NeuronCompilation_setCaching"));
     LOAD(execCreate, "NeuronExecution_create");
     LOAD(execFree, "NeuronExecution_free");
     LOAD(execSetInput, "NeuronExecution_setInput");
@@ -422,6 +424,7 @@ struct NpuNet {
 };
 
 static int g_cache_restored = 0, g_cache_compiled = 0, g_cache_store_ok = 0, g_cache_store_fail = 0, g_cache_restore_fail = 0;
+static int g_cache_cc_rc = -99;
 static char g_cache_last_err[256] = "";
 
 static bool file_exists(const std::string& p) {
@@ -527,7 +530,32 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
     void* comp = nullptr;
     const void* devs[1] = {g_dev};
     rc = g_api.compCreateForDevices(model, devs, 1, &comp);
+    bool ccUsed = false;
+    if (rc == 0 && g_api.compSetCaching && !g_cache_dir.empty()) {
+        // Neuron's own on-disk compile cache (keyed by 32-byte token). The compiler
+        // reuses compiled subgraphs across launches; first launch fills the dir.
+        uint64_t hsh = 1469598103934665603ULL;
+        for (const char* p = label; *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
+        for (int salt = 0; salt < 4; ++salt) {
+            hsh ^= (uint64_t)salt * 0x9E3779B97F4A7C15ULL;
+            hsh *= 1099511628211ULL;
+            uint8_t token[32];
+            for (int i = 0; i < 32; ++i) { hsh ^= hsh >> 33; hsh *= 0xff51afd7ed558ccdULL; token[i] = (uint8_t)(hsh >> 56); }
+            std::string ccdir = g_cache_dir + "/neuron";
+            int src = g_api.compSetCaching(comp, ccdir.c_str(), token);
+            g_cache_cc_rc = src;
+            if (src == 0) { ccUsed = true; break; }
+        }
+    }
     if (rc == 0) rc = g_api.compFinish(comp);
+    if (rc != 0 && ccUsed) {
+        // caching path failed: fall back to a plain compile
+        ev("{\"ev\":\"error\",\"msg\":\"cached compile failed %s rc=%d, retrying uncached\"}", label, rc);
+        if (comp) g_api.compFree(comp);
+        comp = nullptr;
+        rc = g_api.compCreateForDevices(model, devs, 1, &comp);
+        if (rc == 0) rc = g_api.compFinish(comp);
+    }
     if (rc != 0) {
         ev("{\"ev\":\"error\",\"msg\":\"NPU compile failed %s rc=%d (M=%d K=%d N=%d)\"}", label, rc, M, K, N);
         if (comp) g_api.compFree(comp);
@@ -862,6 +890,7 @@ static bool engine_load() {
             }
             if (i < g_cache_dir.size()) p.push_back(g_cache_dir[i]);
         }
+        mkdir((g_cache_dir + "/neuron").c_str(), 0700);
     }
     {
         // tunable fake NN_dtype params from config.json are fixed for 2B4T
@@ -877,8 +906,8 @@ static bool engine_load() {
         if (!load_layer(l, &restored, &compiled)) return false;
     }
     if (!load_lmhead(&restored, &compiled)) return false;
-    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"err\":\"%s\",\"rss\":%ld,\"hwm\":%ld}",
-       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_last_err, read_rss_kb(), read_hwm_kb());
+    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"cc_rc\":%d,\"err\":\"%s\",\"rss\":%ld,\"hwm\":%ld}",
+       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_cc_rc, g_cache_last_err, read_rss_kb(), read_hwm_kb());
     size_t kv = (size_t)g_layers * g_ctx * KVDIM;
     g_kcache.assign(kv, 0);
     g_vcache.assign(kv, 0);
