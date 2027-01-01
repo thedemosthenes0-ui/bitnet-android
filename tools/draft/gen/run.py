@@ -63,8 +63,9 @@ def work(rank, n, path, pr):
     B, NEW = 128, 320; pr = pr[J.get('part', 0) * n + rank::n * J.get('parts', 1)]; W = 40 * B; toks, lens, plen, temps = [], [], [], []; total = 0; step_t = 0; bi = 0
     order = []
     for a in range(0, len(pr) - W, W): c = sorted(pr[a:a + W], key=len); g = [c[i:i + B] for i in range(0, W, B)]; random.Random(a).shuffle(g); order += g
+    BM = B
     while time.time() - t0 < MIN * 60 and bi < len(order):
-        b = order[bi]; bi += 1; P = max(map(len, b)); S = P + NEW
+        b = order[bi]; bi += 1; P = max(map(len, b)); S = P + NEW; B = min(BM, 60000 // S); b = b[:B]  # the KV cache has to fit
         ids = torch.zeros(B, S, dtype=torch.long, device=dev); ok = torch.zeros(B, S, dtype=torch.bool, device=dev)
         for i, x in enumerate(b): ids[i, P - len(x):P] = torch.tensor(x, device=dev); ok[i, P - len(x):] = True
         pos = (ok.long().cumsum(1) - 1).clamp(min=0)

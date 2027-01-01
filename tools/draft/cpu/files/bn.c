@@ -126,3 +126,6 @@ void step(int R, const int* ids, const int* slot, const int* pos, int nw, const 
     }
     free(x); free(y); free(a); free(u); free(s); free(q); free(sm);
 }
+void copy(int from, int to, int n) {
+    for (int l = 0; l < NL; ++l) for (int h = 0; h < 5; ++h) { size_t a = (((size_t)from * NL + l) * 5 + h) * S * HD, b = (((size_t)to * NL + l) * 5 + h) * S * HD; memcpy(KC + b, KC + a, (size_t)n * HD * 2); memcpy(VC + b, VC + a, (size_t)n * HD * 2); }
+}
