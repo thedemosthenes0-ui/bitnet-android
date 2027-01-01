@@ -453,6 +453,7 @@ static int g_opt_rc = -99, g_pref_rc = -99, g_prio_rc = -99, g_boost_rc = -99;
 static int g_wformat = 0;
 static int g_probe_type = 0;
 static int g_w4_mix = -1; // >=0: layers [0, g_w4_mix) use w4, rest stay int8
+static int g_layer_from = 0, g_layer_to = -1; // load loop range (for chunked precompile)
 static bool g_nolm = false;
 static std::string g_optstr; // --optstr: NeuronCompilation_setOptimizationString
 static int g_optstr_rc = -99;
@@ -997,7 +998,10 @@ static bool engine_load() {
     ev("{\"ev\":\"load\",\"layer\":0,\"layers\":%d,\"net\":\"embed\",\"src\":\"quant\",\"ms\":%.1f,\"rss\":%ld}",
        g_layers, now_ms() - t0, read_rss_kb());
     int restored = 0, compiled = 0;
-    for (int l = 0; l < g_layers; ++l) {
+    int lf = g_layer_from, lt = g_layer_to < 0 ? g_layers : g_layer_to;
+    if (lf < 0) lf = 0;
+    if (lt > g_layers) lt = g_layers;
+    for (int l = lf; l < lt; ++l) {
         if (!load_layer(l, &restored, &compiled)) return false;
     }
     if (!g_nolm && !load_lmhead(&restored, &compiled)) return false;
@@ -1849,6 +1853,9 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--wtype") == 0 && i + 1 < argc) { g_probe_type = atoi(argv[++i]); g_wformat = 2; }
         else if (strcmp(a, "--padto") == 0 && i + 1 < argc) g_pad2560_to = atoi(argv[++i]);
         else if (strcmp(a, "--optstr") == 0 && i + 1 < argc) g_optstr = argv[++i];
+        else if (strcmp(a, "--layer-from") == 0 && i + 1 < argc) g_layer_from = atoi(argv[++i]);
+        else if (strcmp(a, "--layer-to") == 0 && i + 1 < argc) g_layer_to = atoi(argv[++i]);
+        else if (strcmp(a, "--noverify") == 0) g_verify = false;
         else if (strcmp(a, "--nolm") == 0) g_nolm = true;
     }
     if (g_wformat != 0 && !g_cache_dir.empty()) {
