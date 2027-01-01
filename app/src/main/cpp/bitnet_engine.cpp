@@ -236,6 +236,7 @@ struct NApi {
     int (*execSetOutput)(void*, int32_t, const void*, void*, size_t) = nullptr;
     int (*execSetBoostHint)(void*, uint8_t) = nullptr;
     int (*execCompute)(void*) = nullptr;
+    int (*compSetOptString)(void*, const char*) = nullptr;
 };
 
 static bool api_load(NApi& a) {
@@ -282,6 +283,7 @@ static bool api_load(NApi& a) {
     a.compSetPreference = reinterpret_cast<decltype(a.compSetPreference)>(dlsym(h, "NeuronCompilation_setPreference"));
     a.compSetPriority = reinterpret_cast<decltype(a.compSetPriority)>(dlsym(h, "NeuronCompilation_setPriority"));
     a.execSetBoostHint = reinterpret_cast<decltype(a.execSetBoostHint)>(dlsym(h, "NeuronExecution_setBoostHint"));
+    a.compSetOptString = reinterpret_cast<decltype(a.compSetOptString)>(dlsym(h, "NeuronCompilation_setOptimizationString"));
 #undef LOAD
     return true;
 }
@@ -450,7 +452,10 @@ static int g_opt_rc = -99, g_pref_rc = -99, g_prio_rc = -99, g_boost_rc = -99;
 // per-tensor, weights still passed as unpacked int8 bytes), 2=probe raw type id.
 static int g_wformat = 0;
 static int g_probe_type = 0;
+static int g_w4_mix = -1; // >=0: layers [0, g_w4_mix) use w4, rest stay int8
 static bool g_nolm = false;
+static std::string g_optstr; // --optstr: NeuronCompilation_setOptimizationString
+static int g_optstr_rc = -99;
 
 static bool file_exists(const std::string& p) {
     struct stat st;
@@ -568,15 +573,21 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
     const void* devs[1] = {g_dev};
     rc = g_api.compCreateForDevices(model, devs, 1, &comp);
     bool ccUsed = false;
-    if (rc == 0 && g_api.compSetCaching && !g_cache_dir.empty()) {
+    if (rc == 0 && g_api.compSetCaching && !g_cache_dir.empty() && g_cache_enabled) {
         // Neuron's own on-disk compile cache (keyed by 32-byte token). The compiler
         // reuses compiled subgraphs across launches; first launch fills the dir.
         uint64_t hsh = 1469598103934665603ULL;
         for (const char* p = label; *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
         // compile options are part of the cache key so stale variants never mix
         hsh ^= (uint64_t)(g_opt_hint * 131 + g_pref * 17 + g_priority); hsh *= 1099511628211ULL;
-        const char* cver = wtype == 0 ? "v29" : (wtype == 1 ? "w4a" : "wta");
+        const char* cver = wtype == 0 ? "v29" : (wtype == 1 ? "w4b" : "wta");
         for (const char* p = cver; *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
+        if (wtype != 0) {
+            // shape is part of the key for experimental formats (int8 keeps its v29 key)
+            uint64_t shp[3] = {(uint64_t)M, (uint64_t)K, (uint64_t)N};
+            for (int i = 0; i < 3; ++i) { hsh ^= shp[i]; hsh *= 1099511628211ULL; }
+        }
+        for (const char* p = g_optstr.c_str(); *p; ++p) { hsh ^= (uint8_t)*p; hsh *= 1099511628211ULL; }
         for (int salt = 0; salt < 4; ++salt) {
             hsh ^= (uint64_t)salt * 0x9E3779B97F4A7C15ULL;
             hsh *= 1099511628211ULL;
@@ -606,6 +617,10 @@ static bool net_prepare(NpuNet& net, int M, int K, int N, const int8_t* w, const
     if (rc == 0 && g_priority) {
         if (g_api.compSetPriority) g_prio_rc = g_api.compSetPriority(comp, g_priority);
         else g_prio_rc = -98;
+    }
+    if (rc == 0 && !g_optstr.empty()) {
+        if (g_api.compSetOptString) g_optstr_rc = g_api.compSetOptString(comp, g_optstr.c_str());
+        else g_optstr_rc = -98;
     }
     if (rc == 0) rc = g_api.compFinish(comp);
     if (rc != 0 && ccUsed) {
@@ -833,6 +848,7 @@ static bool build_layer_net(int l, int which, int M, const char* netName, int K,
     NpuFC& fc = g_nets[l][which];
     fc.M = M; fc.K = K; fc.N = N;
     int wtype = g_wformat;
+    if (g_wformat == 1 && g_w4_mix >= 0 && l >= g_w4_mix) wtype = 0;
     float wscale = 1.0f;
     fc.rescale.clear();
     if (wtype != 0) {
@@ -985,8 +1001,8 @@ static bool engine_load() {
         if (!load_layer(l, &restored, &compiled)) return false;
     }
     if (!g_nolm && !load_lmhead(&restored, &compiled)) return false;
-    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"cc_rc\":%d,\"opt_rc\":%d,\"pref_rc\":%d,\"prio_rc\":%d,\"boost_rc\":%d,\"err\":\"%s\",\"rss\":%ld,\"hwm\":%ld}",
-       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_cc_rc, g_opt_rc, g_pref_rc, g_prio_rc, g_boost_rc, g_cache_last_err, read_rss_kb(), read_hwm_kb());
+    ev("{\"ev\":\"cache\",\"dir\":\"%s\",\"restored\":%d,\"compiled\":%d,\"store_ok\":%d,\"store_fail\":%d,\"restore_fail\":%d,\"cc_rc\":%d,\"opt_rc\":%d,\"pref_rc\":%d,\"prio_rc\":%d,\"boost_rc\":%d,\"ostr_rc\":%d,\"err\":\"%s\",\"rss\":%ld,\"hwm\":%ld}",
+       g_cache_dir.c_str(), g_cache_restored, g_cache_compiled, g_cache_store_ok, g_cache_store_fail, g_cache_restore_fail, g_cache_cc_rc, g_opt_rc, g_pref_rc, g_prio_rc, g_boost_rc, g_optstr_rc, g_cache_last_err, read_rss_kb(), read_hwm_kb());
     size_t kv = (size_t)g_layers * g_ctx * KVDIM;
     g_kcache.assign(kv, 0);
     g_vcache.assign(kv, 0);
@@ -1829,7 +1845,10 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--priority") == 0 && i + 1 < argc) g_priority = atoi(argv[++i]);
         else if (strcmp(a, "--boost") == 0 && i + 1 < argc) g_boost = atoi(argv[++i]);
         else if (strcmp(a, "--w4") == 0) g_wformat = 1;
+        else if (strcmp(a, "--w4mix") == 0 && i + 1 < argc) { g_w4_mix = atoi(argv[++i]); g_wformat = 1; }
         else if (strcmp(a, "--wtype") == 0 && i + 1 < argc) { g_probe_type = atoi(argv[++i]); g_wformat = 2; }
+        else if (strcmp(a, "--padto") == 0 && i + 1 < argc) g_pad2560_to = atoi(argv[++i]);
+        else if (strcmp(a, "--optstr") == 0 && i + 1 < argc) g_optstr = argv[++i];
         else if (strcmp(a, "--nolm") == 0) g_nolm = true;
     }
     if (g_wformat != 0 && !g_cache_dir.empty()) {
