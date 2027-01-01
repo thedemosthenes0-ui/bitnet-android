@@ -599,12 +599,14 @@ static std::vector<float> g_embed_scale; // [VOCAB]
 struct LayerIdx { int qkv = 0, o = 1, gateup = 2, down = 3; };
 // Some output widths (confirmed: N=2560 on Neuron 10.1.4 / mtk-mdla, o_proj and
 // down_proj) compile into nets that emit -inf/garbage at fixed output slots.
-// Splitting those rows across two 1280-wide nets gives exact results reliably.
-static bool g_split2560 = true;
+// Compiling those projections padded to N=3584 (zero rows) gives exact results.
+// (Splitting into two 1280-row nets also worked but the extra compiled nets
+// crashed NeuronCompilation_finish around the 130th net in one process.)
+static int g_pad2560_to = 3584; // 0 disables padding
 struct NpuFC {
-    int M = 0, K = 0, N = 0, parts = 0, partN = 0;
-    NpuNet part[2];
-    bool valid() const { return parts > 0 && part[0].valid() && (parts < 2 || part[1].valid()); }
+    NpuNet net;
+    int M = 0, K = 0, N = 0; // logical shape (net.N may be larger: padded rows)
+    bool valid() const { return net.valid(); }
 };
 static NpuFC g_nets[N_LAYERS_MAX][4];
 static NpuNet g_lmhead;
@@ -730,34 +732,33 @@ static bool build_layer_net(int l, int which, int M, const char* netName, int K,
     }
     NpuFC& fc = g_nets[l][which];
     fc.M = M; fc.K = K; fc.N = N;
-    int parts = (g_split2560 && (which == 1 || which == 3) && N == HIDDEN) ? 2 : 1;
-    fc.parts = parts;
-    fc.partN = N / parts;
-    for (int p = 0; p < parts; ++p) {
-        int pn = fc.partN;
-        char cachePath[512] = "";
-        if (g_cache_enabled && !g_cache_dir.empty()) {
-            if (parts > 1)
-                snprintf(cachePath, sizeof(cachePath), "%s/l%02d_%s_p%d_b%d.net", g_cache_dir.c_str(), l, netName, p, M);
-            else
-                snprintf(cachePath, sizeof(cachePath), "%s/l%02d_%s_b%d.net", g_cache_dir.c_str(), l, netName, M);
-        }
-        bool existed = cachePath[0] && file_exists(cachePath);
-        char label[80];
-        if (parts > 1) snprintf(label, sizeof(label), "l%02d_%s_p%d", l, netName, p);
-        else snprintf(label, sizeof(label), "l%02d_%s", l, netName);
-        double t0 = now_ms();
-        bool ok = net_prepare(fc.part[p], M, K, pn, w.data() + (size_t)p * pn * K, sc.data() + (size_t)p * pn,
-                              cachePath, g_cache_enabled && M != 0, label);
-        double dt = now_ms() - t0;
-        if (!ok) return false;
-        if (existed) ++*restoredCount; else ++*compiledCount;
-        char netLabel[80];
-        if (parts > 1) snprintf(netLabel, sizeof(netLabel), "%s/%d", netName, p + 1);
-        else snprintf(netLabel, sizeof(netLabel), "%s", netName);
-        ev("{\"ev\":\"load\",\"layer\":%d,\"layers\":%d,\"net\":\"%s\",\"src\":\"%s\",\"ms\":%.1f,\"rss\":%ld}",
-           l + 1, g_layers, netLabel, existed ? "cache" : "compile", dt, read_rss_kb());
+    int Nmodel = N;
+    if (g_pad2560_to > N && (which == 1 || which == 3) && N == HIDDEN) Nmodel = g_pad2560_to;
+    const int8_t* wptr = w.data();
+    const float* scptr = sc.data();
+    std::vector<int8_t> wpad;
+    std::vector<float> scpad;
+    if (Nmodel != N) {
+        wpad.assign((size_t)Nmodel * K, 0);
+        memcpy(wpad.data(), w.data(), (size_t)N * K);
+        scpad.assign((size_t)Nmodel, 1.0f);
+        memcpy(scpad.data(), sc.data(), (size_t)N * sizeof(float));
+        wptr = wpad.data();
+        scptr = scpad.data();
     }
+    char cachePath[512] = "";
+    if (g_cache_enabled && !g_cache_dir.empty())
+        snprintf(cachePath, sizeof(cachePath), "%s/l%02d_%s_b%d_n%d.net", g_cache_dir.c_str(), l, netName, M, Nmodel);
+    bool existed = cachePath[0] && file_exists(cachePath);
+    char label[80];
+    snprintf(label, sizeof(label), "l%02d_%s", l, netName);
+    double t0 = now_ms();
+    bool ok = net_prepare(fc.net, M, K, Nmodel, wptr, scptr, cachePath, g_cache_enabled && M != 0, label);
+    double dt = now_ms() - t0;
+    if (!ok) return false;
+    if (existed) ++*restoredCount; else ++*compiledCount;
+    ev("{\"ev\":\"load\",\"layer\":%d,\"layers\":%d,\"net\":\"%s\",\"src\":\"%s\",\"ms\":%.1f,\"rss\":%ld}",
+       l + 1, g_layers, netName, existed ? "cache" : "compile", dt, read_rss_kb());
     return true;
 }
 
@@ -931,26 +932,25 @@ struct NpuBackend : Backend {
     bool fc(int layer, int which, const float* in, int B, float* out) override {
         NpuFC& f = g_nets[layer][which];
         if (!f.valid()) return false;
-        const int K = f.K, N = f.N, pn = f.partN;
+        NpuNet& n = f.net;
+        const int K = f.K, N = f.N;
         if ((int)g_actbuf.size() < K) g_actbuf.resize(K);
-        for (int p = 0; p < f.parts; ++p) {
-            NpuNet& n = f.part[p];
-            for (int b = 0; b < B; ++b) {
-                quant_act_row(in + (size_t)b * K, K, g_actbuf.data());
-                uint16_t* dst = n.in.data() + (size_t)b * K;
-                for (int k = 0; k < K; ++k) dst[k] = f2h(g_actbuf[k]);
-            }
-            // zero pad rows
-            if (B < n.M) {
-                size_t zs = (size_t)B * K;
-                memset(n.in.data() + zs, 0, (n.in.size() - zs) * 2);
-            }
-            if (!net_run(n)) return false;
-            for (int b = 0; b < B; ++b) {
-                const uint16_t* src = n.out.data() + (size_t)b * pn;
-                float* dst = out + (size_t)b * N + (size_t)p * pn;
-                for (int j = 0; j < pn; ++j) dst[j] = h2f(src[j]);
-            }
+        for (int b = 0; b < B; ++b) {
+            quant_act_row(in + (size_t)b * K, K, g_actbuf.data());
+            uint16_t* dst = n.in.data() + (size_t)b * K;
+            for (int k = 0; k < K; ++k) dst[k] = f2h(g_actbuf[k]);
+        }
+        // zero pad rows
+        if (B < n.M) {
+            size_t zs = (size_t)B * K;
+            memset(n.in.data() + zs, 0, (n.in.size() - zs) * 2);
+        }
+        if (!net_run(n)) return false;
+        // copy logical columns only (n.N may be padded larger than N)
+        for (int b = 0; b < B; ++b) {
+            const uint16_t* src = n.out.data() + (size_t)b * n.N;
+            float* dst = out + (size_t)b * N;
+            for (int j = 0; j < N; ++j) dst[j] = h2f(src[j]);
         }
         return true;
     }
@@ -1462,18 +1462,16 @@ static void run_verify() {
     {
         auto ones_probe = [&](int which, const char* tag) {
             NpuFC& f = g_nets[0][which];
-            const int K = f.K, N = f.N, pn = f.partN;
+            NpuNet& net = f.net;
+            const int K = f.K, N = f.N;
+            for (int b = 0; b < net.M; ++b)
+                for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? 1.0f : 0.0f);
             std::vector<float> got(N, 0.f);
-            for (int p = 0; p < f.parts; ++p) {
-                NpuNet& net = f.part[p];
-                for (int b = 0; b < net.M; ++b)
-                    for (int k = 0; k < K; ++k) net.in[(size_t)b * K + k] = f2h(b == 0 ? 1.0f : 0.0f);
-                if (!net_run(net)) {
-                    ev("{\"ev\":\"verify\",\"stage\":\"%s_ones\",\"cos\":-2,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
-                    return;
-                }
-                for (int n = 0; n < pn; ++n) got[p * pn + n] = h2f(net.out[n]);
+            if (!net_run(net)) {
+                ev("{\"ev\":\"verify\",\"stage\":\"%s_ones\",\"cos\":-2,\"maxabs\":0,\"rms_ref\":0,\"rms_npu\":0,\"nan_npu\":0,\"inf_npu\":0}", tag);
+                return;
             }
+            for (int n = 0; n < N; ++n) got[n] = h2f(net.out[n]);
             const CpuLayerW& cw = g_cpuw[0];
             std::vector<float> exp(N, 0.f);
             for (int n = 0; n < N; ++n) {
@@ -1569,7 +1567,7 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--verify") == 0) g_verify = true;
         else if (strcmp(a, "--compile-only") == 0) compileOnly = true;
         else if (strcmp(a, "--nocache") == 0) g_cache_enabled = false;
-        else if (strcmp(a, "--nosplit") == 0) g_split2560 = false;
+        else if (strcmp(a, "--nopad") == 0) g_pad2560_to = 0;
     }
     if (g_batch < 1) g_batch = 1;
     if (g_batch > 64) g_batch = 64;
