@@ -21,8 +21,12 @@ def work(rank, path, tk, D):
         v, ix = F.linear(h, m.E).float().topk(40, -1); p = (v / t.clamp(min=.1)[:, None]).softmax(-1); c = p.cumsum(-1) - p; p = p.masked_fill(c > torch.where(t < .8, .9, .95)[:, None], 0)
         return torch.where(t == 0, ix[:, 0], ix.gather(1, torch.multinomial(p, 1))[:, 0])
     g = lambda x: torch.as_tensor(x, device=dev)
+    end = len(tok.encode("Assistant: ", add_special_tokens=False).ids); pre = []  # the long tool prompt is read once per date
+    for d in scen.DATES:
+        p = ([128000] + scen.encode(tok, [("System", scen.SYS.format(d) + scen.TOOLS)] + scen.EX))[:-end]; n = len(p); i = g([p]); kv = [torch.zeros(m.L, 1, 5, n, 128, dtype=torch.half, device=dev) for _ in range(2)]
+        m.forward(i, ar[None, :n], (ar[:n] <= ar[:n, None])[None, None], kv); pre.append((p, kv))
     def prefill(sl, ids, st, n, t):
-        sl, ids, st, n, t = map(g, (sl, ids, st, n, t)); pos = st[:, None] + ar[:PT]; lim = int(pos.max()) + 1
+        sl, ids, st, n, t = map(g, (sl, ids, st, n, t)); pos = st[:, None] + ar[:ids.shape[1]]; lim = int(pos.max()) + 1
         h, _ = m.forward(ids, pos, (ar[:lim] <= pos[..., None])[:, None], C, slot=sl, lim=lim); return sample(h[torch.arange(len(sl), device=dev), n - 1], t).tolist()
     def decode(ids, pos, live, t):
         ids, pos, live, t = map(g, (ids, pos, live, t)); out = []; top = int(pos.max())
@@ -54,9 +58,19 @@ def work(rank, path, tk, D):
     while time.time() - t0 < J['minutes'] * 60:
         a = time.time()
         while True:  # read every prompt or user turn that waits
-            job = sorted((i for i in range(SL) if slots[i]['done'] < len(slots[i]['ids']) - 1), key=lambda i: slots[i]['done'])[:PR]
-            if not job: break
-            n = [min(PT, len(slots[i]['ids']) - slots[i]['done']) for i in job]; ids = np.zeros((len(job), PT), np.int64)
+            wait = [i for i in range(SL) if slots[i]['done'] < len(slots[i]['ids']) - 1]
+            if not wait: break
+            for i in wait:
+                s = slots[i]
+                for p, kv in pre if s['done'] == 0 else ():
+                    if s['ids'][:len(p)] == p:
+                        for c, x in zip(C, kv): c[:, i, :, :len(p)] = x[:, 0]
+                        s['done'] = len(p)
+            todo = lambda i: min(PT, len(slots[i]['ids']) - slots[i]['done']); wait.sort(key=todo); job = wait[:1]
+            for i in wait[1:]:  # similar lengths together, up to PR * PT positions
+                if (len(job) + 1) * todo(i) > PR * PT: break
+                job.append(i)
+            n = [todo(i) for i in job]; ids = np.zeros((len(job), max(n)), np.int64)
             for j, i in enumerate(job): s = slots[i]; ids[j, :n[j]] = s['ids'][s['done']:s['done'] + n[j]]
             y = prefill(job, ids, [slots[i]['done'] for i in job], n, np.array([slots[i]['c'].temp for i in job], np.float32))
             for j, i in enumerate(job):

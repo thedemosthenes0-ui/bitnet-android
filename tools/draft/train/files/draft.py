@@ -3,6 +3,7 @@
 Entry i of the context holds BitNet's residual at token i (after TAPS layers) and the embedding of token i+1, and predicts
 token i+2. Later draft steps have no residual yet and take the draft's own output instead."""
 import torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 TAPS = (11, 23, 28); WINDOW = 256
 
 def norm(x):
@@ -38,29 +39,34 @@ class Draft(nn.Module):
         def f(x):
             a, b = x[..., :32].float(), x[..., 32:].float(); return torch.cat([a * c - b * n, b * c + a * n], -1).to(x.dtype)
         return f
-    def unroll(s, feats, emb, K, pad):
-        """feats: [B,T,2560] per tap; emb [B,T+K,2560] embedding of token i+1; pad [B,T] valid entries.
-        Runs the K draft steps of every start position at once; returns K normed outputs [B,T,d]."""
-        B, T = feats[0].shape[:2]; dev = emb.device; ar = torch.arange(T, device=dev)
+    def context(s, feats, emb, pad):
+        """Step 0 for every position: outputs [B,T,d], and each layer's K and V for the later steps."""
+        B, T = feats[0].shape[:2]; ar = torch.arange(T, device=emb.device); rot = s.rot(ar); kv = []
         x = s.f(torch.cat([norm(f) for f in feats], -1)) + s.e(emb[:, :T].float())
-        m0 = ((ar[:, None] >= ar) & (ar[:, None] - ar < WINDOW))[None] & pad[:, None]; m0 = m0 | torch.eye(T, dtype=torch.bool, device=dev)
-        outs = []; ctx = [None] * len(s.lay)
-        for j in range(K):
-            rot = s.rot(ar + j)
-            if j: x = s.a(outs[-1]) + s.e(emb[:, j:j + T].float())
-            for li, L in enumerate(s.lay):
-                q, k, v = L.split(x, rot); g = L.nh // L.nk
-                if j == 0:
-                    ctx[li] = [k, v, [], []]
-                    a = F.scaled_dot_product_attention(q.reshape(B, L.nk, g * T, L.hd), k, v, attn_mask=m0[:, None].repeat(1, 1, g, 1))
-                else:
-                    k0, v0, ks, vs = ctx[li]; ks.append(k); vs.append(v); Q = q.reshape(B, L.nk, g, T, L.hd)
-                    s0 = (Q.reshape(B, L.nk, g * T, L.hd) @ k0.transpose(2, 3)).reshape(B, L.nk, g, T, T).float().masked_fill(~m0[:, None, None], -1e9)
-                    KS, VS = torch.stack(ks, 3), torch.stack(vs, 3)  # [B,nk,T,j,hd]: what this very start has drafted so far
-                    s1 = torch.einsum('bngtd,bntjd->bngtj', Q, KS).float()
-                    p = (torch.cat([s0, s1], -1) / L.hd ** .5).softmax(-1).to(v0.dtype)
-                    a = p[..., :T] @ v0[:, :, None] + torch.einsum('bngtj,bntjd->bngtd', p[..., T:], VS)
-                a = a.reshape(B, L.nh, T, L.hd).transpose(1, 2).reshape(B, T, L.d)
-                x = L.rest(x, a)
-            outs.append(norm(x) * s.nf)
+        m = (((ar[:, None] >= ar) & (ar[:, None] - ar < WINDOW))[None] & pad[:, None] | torch.eye(T, dtype=torch.bool, device=emb.device))[:, None]
+        for L in s.lay:
+            q, k, v = L.split(x, rot); g = L.nh // L.nk; kv += [k, v]
+            a = F.scaled_dot_product_attention(q.reshape(B, L.nk, g * T, L.hd), k, v, attn_mask=m.repeat(1, 1, g, 1)); x = L.rest(x, a.reshape(B, L.nh, T, L.hd).transpose(1, 2).reshape(B, T, L.d))
+        return (norm(x) * s.nf, *kv)
+    def step(s, j, o, e, at, m, *kv):
+        """Step j of the starts at [B,P]: o = the last outputs [B,P,d], e = embedding of the token guessed last, m [B,1,1,P,T] what a start sees.
+        kv: per layer K, V of the context, then K, V [B,nk,P,j-1,hd] of this start's own steps."""
+        B, P = at.shape; x = s.a(o) + s.e(e.float()); new = []; t = (at + j).float()[:, None, :, None] / (10000. ** (torch.arange(0, 64, 2, device=at.device) / 64)); c, n = t.cos(), t.sin()
+        def rot(x): a, b = x[..., :32].float(), x[..., 32:].float(); return torch.cat([a * c - b * n, b * c + a * n], -1).to(x.dtype)
+        for li, L in enumerate(s.lay):
+            k0, v0, ks, vs = kv[4 * li:4 * li + 4]; q, k, v = L.split(x, rot); ks, vs = torch.cat([ks, k[:, :, :, None]], 3), torch.cat([vs, v[:, :, :, None]], 3); new += [ks, vs]
+            Q = q.reshape(B, L.nk, -1, P, L.hd); s0 = (Q @ k0[:, :, None].transpose(-1, -2)).float().masked_fill(~m, -1e9); s1 = torch.einsum('bngtd,bntjd->bngtj', Q, ks).float()
+            p = (torch.cat([s0, s1], -1) / L.hd ** .5).softmax(-1).to(v0.dtype); T = k0.shape[2]; a = p[..., :T] @ v0[:, :, None] + torch.einsum('bngtj,bntjd->bngtd', p[..., T:], vs)
+            x = L.rest(x, a.reshape(B, L.nh, P, L.hd).transpose(1, 2).reshape(B, P, L.d))
+        return (norm(x) * s.nf, *new)
+    def unroll(s, feats, emb, K, pad, at=None):
+        """feats: [B,T,2560] per tap; emb [B,T+K,2560] embedding of token i+1; pad [B,T] valid entries.
+        Runs the K guess steps of the start positions at [B,P] (default: all); returns K normed outputs [B,P,d]. Memory: one step at a time."""
+        B, T = feats[0].shape[:2]; ck = (lambda f, *a: checkpoint(f, *a, use_reentrant=False)) if torch.is_grad_enabled() else (lambda f, *a: f(*a)); ar = torch.arange(T, device=emb.device)
+        if at is None: at = ar[None].expand(B, T)
+        pick = lambda x, i: x.gather(1, i[..., None].expand(-1, -1, x.shape[-1])); o, *kv = ck(s.context, feats, emb, pad); outs = [pick(o, at)]
+        m = ((at[..., None] >= ar) & (at[..., None] - ar < WINDOW) & pad[:, None] | (at[..., None] == ar))[:, None, None]; own = []
+        for li, L in enumerate(s.lay): own += [x.gather(2, at[:, None, :, None].expand(-1, L.nk, -1, L.hd))[:, :, :, None][:, :, :, :0] for x in kv[2 * li:2 * li + 2]]
+        for j in range(1, K):
+            a = [y for li in range(len(s.lay)) for y in (*kv[2 * li:2 * li + 2], *own[2 * li:2 * li + 2])]; o, *own = ck(s.step, j, outs[-1], pick(emb, at + j), at, m, *a); outs.append(o)
         return outs

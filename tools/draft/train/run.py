@@ -4,15 +4,16 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import time, json, math, glob, random
 FILES = os.environ.get('KJOB_FILES', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'files')); sys.path.insert(0, FILES)
 import numpy as np, torch, torch.nn.functional as F, torch.distributed as dist, torch.multiprocessing as mp
+from torch.utils.checkpoint import checkpoint
 J = json.load(open(FILES + '/job.json')) if os.path.exists(FILES + '/job.json') else {}
-HOURS = J.get('hours', 5); OUT = os.environ.get('KJOB_OUT', '.'); K = 7; TOK = J.get('tok', 7168); NP = 768; CFG = J.get('cfg', [[1024, 1], [1280, 2]]); VD = J.get('vd', 16384); LR = J.get('lr', 5e-4)
+HOURS = J.get('hours', 5); OUT = os.environ.get('KJOB_OUT', '.'); K = 7; TOK = J.get('tok', 7168); NP = 1536; CFG = J.get('cfg', [[1024, 1], [1280, 2]]); VD = J.get('vd', 24576); LR = J.get('lr', 5e-4)
 SHARE = J.get('share', .7)  # of the written tokens in a training batch that come from realistic conversations (conv*), the rest is general text (gen*)
 
 def read(pat):
     """(tokens, written by BitNet?, temperature, use case) per conversation."""
     S = []
     for p in sorted(glob.glob(FILES + '/' + pat)):
-        z = np.load(p); o = 0
+        z = dict(np.load(p)); o = 0  # dict: every z['x'] on the file itself would read it again
         for i, L in enumerate(z['lens']):
             t = z['toks'][o:o + L].astype(np.int64)
             if 'mask' in z: m = z['mask'][o:o + L].astype(bool)
@@ -96,10 +97,36 @@ def work(rank, n, path):
                 o.append(q[1].pop())
             c = sorted(o, key=lambda x: len(x[0])); g = []; cur = []
             for x in c:
-                if cur and len(x[0]) * (len(cur) + 1) > TOK: g.append(cur); cur = []
+                if cur and len(x[0]) * (len(cur) + 1) > tok: g.append(cur); cur = []
                 cur.append(x)
             rnd.shuffle(g); yield from g
-    it = batches(); next_eval = 0.
+    def head_loss(m, o, t, w):  # o [N,d] outputs, t [N,2560] BitNet's hidden state for the same token
+        with torch.no_grad(): tl = F.linear(t, Es).float(); q = .5 * tl.softmax(-1); q.scatter_add_(1, tl.argmax(-1, keepdim=True), torch.full((len(t), 1), .5, device=dev))
+        return -((q * m.head(o).float().log_softmax(-1)).sum(-1) * w).sum() / w.sum().clamp(min=1)
+    def losses(c):
+        ids, pad, res = batch(c, dev); B, T = ids.shape; h, taps = teacher(tm, ids, pad); emb = F.embedding(F.pad(ids[:, 1:], (0, K + 1)), tm.E); hp = F.pad(h, (0, 0, 0, K + 1)); rp = F.pad(res, (0, K + 2)); out = []
+        at = torch.where(rp[:, 2:T + 2], torch.rand(B, T, device=dev), -1.).topk(max(8, T // 2), 1)[1]; b = torch.arange(B, device=dev)[:, None]  # half of the positions start a draft
+        for m in mods:
+            with torch.autocast('cuda', dtype=torch.float16, enabled=cuda):
+                loss = 0.
+                for j, o in enumerate(m.unroll(taps, emb, K, pad, at)):
+                    ok = rp[b, at + j + 2].flatten(); ix = torch.where(ok, torch.rand(ok.shape, device=dev), -1.).topk(min(NP, len(ok)))[1]
+                    loss = loss + .9 ** j * checkpoint(head_loss, m, o.flatten(0, 1)[ix], hp[b, at + j + 1].flatten(0, 1)[ix], ok[ix].float(), use_reentrant=False)
+            loss = loss / sum(.9 ** j for j in range(K)); sc.scale(loss).backward(); out.append(loss.item())
+        return out
+    # the largest batch first: shrink it until it fits
+    def fit():
+        nonlocal tok
+        big = sorted(conv + gen, key=lambda x: -len(x[0])); mid = sorted(conv + gen, key=lambda x: abs(len(x[0]) - 420))
+        while cuda:
+            try:
+                for q in (big, mid): losses(q[:max(1, tok // len(q[0][0]))]); opt.zero_grad(set_to_none=True)
+                if torch.cuda.max_memory_allocated() < 13.2 * 2 ** 30: break
+            except torch.OutOfMemoryError: pass
+            opt.zero_grad(set_to_none=True); torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(); tok = int(tok * .85)
+        t = torch.tensor([tok], device=dev); dist.all_reduce(t, op=dist.ReduceOp.MIN); tok = int(t)
+        if rank == 0: print('batch', tok, 'tokens, peak', torch.cuda.max_memory_allocated() >> 20 if cuda else 0, 'MB', flush=True)
+    tok = TOK; sc.scale(torch.zeros(1, device=dev)); fit(); t0 = time.time(); it = batches(); next_eval = 0.
     while True:
         fr = (time.time() - t0) / (HOURS * 3600); t = torch.tensor([fr], device=dev); dist.broadcast(t, 0); fr = t.item()
         if fr >= next_eval or fr >= 1:
@@ -115,19 +142,7 @@ def work(rank, n, path):
             dist.barrier()
             if fr >= 1: break
         for g in opt.param_groups: g['lr'] = LR * min(1, (step + 1) / 200) * (.5 + .5 * math.cos(math.pi * min(1, fr))) + 1e-6
-        ids, pad, res = batch(next(it), dev); B, T = ids.shape; h, taps = teacher(tm, ids, pad)
-        emb = F.embedding(F.pad(ids[:, 1:], (0, K + 1)), tm.E); hp = F.pad(h, (0, 0, 0, K + 1)); rp = F.pad(res, (0, K + 2))
-        for mi, m in enumerate(mods):
-            with torch.autocast('cuda', dtype=torch.float16, enabled=cuda): outs = m.unroll(taps, emb, K, pad)
-            loss = 0.
-            for j, o in enumerate(outs):
-                ix = (rp[:, j + 2:j + 2 + T] & rp[:, j + 1:j + 1 + T] | rp[:, j + 2:j + 2 + T]).flatten().nonzero()[:, 0]
-                if len(ix) == 0: continue
-                ix = ix[torch.randint(len(ix), (NP,), device=dev)]
-                with torch.no_grad(): tl = F.linear(hp[:, j + 1:j + 1 + T].flatten(0, 1)[ix], Es).float(); tp = .5 * tl.softmax(-1); tp.scatter_add_(1, tl.argmax(-1, keepdim=True), torch.full((NP, 1), .5, device=dev))
-                with torch.autocast('cuda', dtype=torch.float16, enabled=cuda): lg = m.head(o.flatten(0, 1)[ix])
-                loss = loss - .9 ** j * (tp * lg.float().log_softmax(-1)).sum(-1).mean()
-            loss = loss / sum(.9 ** j for j in range(K)); sc.scale(loss).backward(); log[mi] += loss.item(); del outs, loss
+        for mi, x in enumerate(losses(next(it))): log[mi] += x
         for p in ps:
             if p.grad is None: p.grad = torch.zeros_like(p)
         fl = torch.cat([p.grad.flatten() for p in ps]); dist.all_reduce(fl); fl /= n; o = 0
