@@ -45,7 +45,9 @@ def work(rank, path, tk, D):
         nonlocal total
         s = slots[i]; s['ids'].append(x); s['mask'].append(1); total += 1; e = None
         if x not in (EOT, 128001) and len(s['ids']) - s['start'] < NEW and len(s['ids']) < HEAD: return True
-        if x == EOT: e = s['c'].more(tok.decode(s['ids'][s['start']:-1], skip_special_tokens=True))
+        if x == EOT:
+            try: e = s['c'].more(tok.decode(s['ids'][s['start']:-1], skip_special_tokens=True))
+            except Exception as ex: print('conversation ended by', repr(ex)[:200], flush=True)  # one odd reply must not stop the job
         if e: e = scen.encode(tok, e)
         if e and len(s['ids']) + len(e) < HEAD - 200: s['ids'] += e; s['mask'] += [0] * len(e); s['start'] = len(s['ids'])
         else: fin.append(s); slots[i] = new()

@@ -35,11 +35,12 @@ def js(code):
     out = []
     for e in re.findall(r'print\((.*?)\)\s*(?:;|$|\n)', code + '\n', re.S) or []:
         e = re.sub(r'\bMath\.', '', e).replace('^', '**'); e = re.sub(r'\.toFixed\(\d\)', '', e)
-        if not re.fullmatch(r'[\d\s+\-*/().,%]*((sqrt|pow|round|floor|abs)[\d\s+\-*/().,%]*)*', e) or len(e) > 80 or e.count('**') > 1: return None
-        try: v = eval(e, {'__builtins__': {}}, {'sqrt': lambda x: x ** .5, 'pow': lambda a, b: a ** b if abs(b) < 40 else 0, 'round': round, 'floor': lambda x: int(x // 1), 'abs': abs})
+        if not re.fullmatch(r'[\d\s+\-*/().,%]*((sqrt|pow|round|floor|abs)[\d\s+\-*/().,%]*)*', e) or len(e) > 80 or e.count('**') > 1 or re.search(r'\*\*\s*[(\s+-]*\d{3}', e): return None
+        try:
+            v = eval(e, {'__builtins__': {}}, {'sqrt': lambda x: x ** .5, 'pow': lambda a, b: a ** b if abs(b) < 40 else 0, 'round': lambda x: int((x + .5) // 1), 'floor': lambda x: int(x // 1), 'abs': abs})
+            if type(v) not in (int, float): return None  # BitNet also writes print(...) or print(1, 2)
+            out.append(str(int(v)) if float(v).is_integer() and abs(v) < 1e21 else repr(float(v)))
         except Exception: return None
-        if isinstance(v, (tuple, complex)): return None
-        out.append(str(int(v)) if float(v).is_integer() and abs(v) < 1e21 else repr(float(v)))
     return '\n'.join(out) or None
 
 def results(row, r):
