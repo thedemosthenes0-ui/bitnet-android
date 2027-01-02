@@ -49,7 +49,7 @@ def evaluate(tm, mods, vocab, hold, dev, rank=0, world=1):
                         while i + 2 <= e0: a = 1 + int(acc[b, i, k - 1]); n += max(1, min(a, e0 - 1 - i)); z += 1; i += a
                         for key in ('ALL', cat, f't{tmp:.1f}'): q = st[mi].setdefault(key, {}).setdefault(k, [0, 0]); q[0] += n; q[1] += z
     if world > 1:
-        al = [None] * world; dist.all_gather_object(al, st); st = [{} for _ in mods]
+        al = [None] * world; dist.all_gather_object(al, st, group=GLOO); st = [{} for _ in mods]
         for q in al:
             for a, b in zip(st, q):
                 for key, x in b.items():
@@ -62,6 +62,9 @@ def work(rank, n, path):
     if os.environ.get('LAY'): import draft; BitNet.L = int(os.environ['LAY']); draft.TAPS = (0, 1, 2)  # quick test
     cuda = torch.cuda.is_available(); dev = f'cuda:{rank}' if cuda else 'cpu'; torch.manual_seed(1)
     dist.init_process_group('nccl' if cuda else 'gloo', init_method='tcp://127.0.0.1:29511', rank=rank, world_size=n)
+    global GLOO
+    GLOO = dist.new_group(backend='gloo')  # scores are Python objects: over nccl they all land on GPU 0 and hang
+    if cuda: torch.cuda.set_device(rank)
     conv, gen, hold = read('conv*.npz'), read('gen*.npz'), read('exam*.npz'); rnd0 = random.Random(3); rnd0.shuffle(conv); rnd0.shuffle(gen); rnd0.shuffle(hold)
     if not hold: q = conv or gen; hold = q[:200]; del q[:200]
     hold = hold[:J.get('exam', 1200)] + gen[:60]; gen = gen[60:]; cc, cg = np.zeros(128256), np.zeros(128256)
