@@ -32,22 +32,28 @@ def teacher(tm, ids, pad):
     B, T = ids.shape; dev = ids.device; m = torch.ones(T, T, dtype=torch.bool, device=dev).tril()[None, None].expand(B, 1, T, T)
     with torch.no_grad(): return tm.forward(ids, torch.arange(T, device=dev)[None].expand(B, T), m, taps=TAPS)
 
-def evaluate(tm, mods, vocab, hold, dev):
+def evaluate(tm, mods, vocab, hold, dev, rank=0, world=1):
     """Tokens per pass for every use case: walks through each answer from pass to pass with k drafts."""
-    st = [{} for _ in mods]; hold = sorted(hold, key=lambda x: len(x[0]))
+    st = [{} for _ in mods]; hold = sorted(hold, key=lambda x: len(x[0]))[rank::world]; cuda = dev != 'cpu'
     while hold:
         c = [hold.pop(0)]
         while hold and len(hold[0][0]) * (len(c) + 1) <= 9000: c.append(hold.pop(0))
         ids, pad, _ = batch(c, dev); B, T = ids.shape; h, taps = teacher(tm, ids, pad); emb = F.embedding(F.pad(ids[:, 1:], (0, K + 1)), tm.E); del h
         for mi, m in enumerate(mods):
             with torch.no_grad(), torch.autocast(dev.split(':')[0], dtype=torch.float16, enabled=dev != 'cpu'): outs = m.unroll(taps, emb, K, pad)
-            ok = [vocab[m.head(o.to(m.head.weight.dtype)).argmax(-1)] == F.pad(ids, (0, K + 2), value=-1)[:, j + 2:j + 2 + T] for j, o in enumerate(outs)]; acc = torch.stack(ok, -1).long().cumprod(-1).cumsum(-1).cpu().numpy(); del outs
+            W = m.head.weight.half() if cuda else m.head.weight; ok = [vocab[F.linear(o.to(W.dtype), W).argmax(-1)] == F.pad(ids, (0, K + 2), value=-1)[:, j + 2:j + 2 + T] for j, o in enumerate(outs)]; acc = torch.stack(ok, -1).long().cumprod(-1).cumsum(-1).cpu().numpy(); del outs
             for b, (t, w, tmp, cat) in enumerate(c):
                 for s0, e0 in zip(np.flatnonzero(w & ~np.concatenate([[False], w[:-1]])), np.flatnonzero(w & ~np.concatenate([w[1:], [False]]))):
                     for k in (1, 2, 3, 4, 5, 7):
                         i = s0 - 1; n = z = 0  # token i+1 is known
                         while i + 2 <= e0: a = 1 + int(acc[b, i, k - 1]); n += max(1, min(a, e0 - 1 - i)); z += 1; i += a
                         for key in ('ALL', cat, f't{tmp:.1f}'): q = st[mi].setdefault(key, {}).setdefault(k, [0, 0]); q[0] += n; q[1] += z
+    if world > 1:
+        al = [None] * world; dist.all_gather_object(al, st); st = [{} for _ in mods]
+        for q in al:
+            for a, b in zip(st, q):
+                for key, x in b.items():
+                    for k, v in x.items(): z = a.setdefault(key, {}).setdefault(k, [0, 0]); z[0] += v[0]; z[1] += v[1]
     return ['; '.join(f'{c} ' + ' '.join(f'{v[0] / max(1, v[1]):.2f}' for _, v in sorted(x.items())) for c, x in sorted(q.items())) for q in st]
 
 def work(rank, n, path):
@@ -131,13 +137,14 @@ def work(rank, n, path):
         fr = (time.time() - t0) / (HOURS * 3600); t = torch.tensor([fr], device=dev); dist.broadcast(t, 0); fr = t.item()
         if fr >= next_eval or fr >= 1:
             next_eval = fr + J.get('every', .05)
+            te = time.time(); keep = [[p.detach().clone() for p in m.parameters()] for m in mods]
+            with torch.no_grad():
+                for m, e in zip(mods, ema): [p.copy_(x) for p, x in zip(m.parameters(), e)]
+            r = evaluate(tm, mods, vocab, list(hold) if fr >= 1 else hold[:J.get('quick', 240)], dev, rank, n)  # the whole exam only at the end
+            with torch.no_grad():
+                for m, e in zip(mods, keep): [p.copy_(x) for p, x in zip(m.parameters(), e)]
             if rank == 0:
-                keep = [[p.detach().clone() for p in m.parameters()] for m in mods]
-                with torch.no_grad():
-                    for m, e in zip(mods, ema): [p.copy_(x) for p, x in zip(m.parameters(), e)]
-                for (d, l), x in zip(CFG, evaluate(tm, mods, vocab, list(hold), dev)): print(f'EVAL {fr:.2f} step {step} d{d} l{l} k=1,2,3,4,5,7: ' + x, flush=True)
-                with torch.no_grad():
-                    for m, e in zip(mods, keep): [p.copy_(x) for p, x in zip(m.parameters(), e)]
+                for (d, l), x in zip(CFG, r): print(f'EVAL {fr:.2f} step {step} d{d} l{l} ({time.time() - te:.0f} s) k=1,2,3,4,5,7: ' + x, flush=True)
                 save('x')
             dist.barrier()
             if fr >= 1: break
@@ -160,4 +167,4 @@ def work(rank, n, path):
 if __name__ == '__main__':
     from huggingface_hub import hf_hub_download
     path = os.environ.get('MODEL') or hf_hub_download('microsoft/bitnet-b1.58-2B-4T', 'model.safetensors')
-    n = max(1, torch.cuda.device_count()); print('gpus', n, flush=True); mp.spawn(work, (n, path), nprocs=n)
+    n = max(int(os.environ.get('NPROC', 1)), torch.cuda.device_count()); print('gpus', n, flush=True); mp.spawn(work, (n, path), nprocs=n)
