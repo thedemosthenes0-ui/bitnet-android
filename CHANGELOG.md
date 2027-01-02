@@ -2,6 +2,7 @@
 
 ## 1.1, in work (not released, not yet run on the phone)
 
+- Draft model: the small size (d1024, 1 layer) is chosen: 2.33 tokens per pass on the full exam after 2 h, the large one (d1280, 2 layers) 2.28 at about twice the CPU work. The conversation writer takes its mix of use cases from `job.json` (`cats`).
 - A small draft model on the CPU guesses the next tokens and the NPU checks up to 8 at once. Every token is still sampled from BitNet itself.
 - Short chats (up to 1024 tokens) run on nets with half the window. Packed weights: 20 % faster with the same output.
 - "Quiz me" asks a question and waits for your answer, instead of starting the calculator or looking up the answer itself.

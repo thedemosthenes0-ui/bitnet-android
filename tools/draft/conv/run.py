@@ -34,7 +34,7 @@ def work(rank, path, tk, D):
             lim = min(S, top + j + 1); h, _ = m.forward(ids[:, None], pos[:, None], (ar[:lim] <= pos[:, None])[:, None, None], C, slot=allsl, lim=lim)
             y = sample(h[:, 0], t); out.append(torch.where(live, y, -1)); nl = live & (y != EOT) & (y != 128001) & (pos + 2 < HEAD); ids = torch.where(live, y, ids); pos = torch.where(live, pos + 1, pos); live = nl
         return torch.stack(out, 1).tolist()
-    r = random.Random(seed); cats = list(scen.CATS); w = list(scen.CATS.values()); fin = []; part = total = 0
+    r = random.Random(seed); cats = list(scen.CATS); w = [J.get('cats', scen.CATS)[c] for c in cats]; fin = []; part = total = 0
     def new():
         while True:
             c = scen.Conv(r.choices(cats, w)[0], r, D); ids = [128000] + scen.encode(tok, c.turns)
